@@ -2,6 +2,7 @@ package org.questhead;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.media.MediaCodec;
@@ -215,7 +216,6 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         keyStrip = new LinearLayout(this);
         keyStrip.setOrientation(LinearLayout.HORIZONTAL);
         keyStrip.setGravity(Gravity.CENTER);
-        keyStrip.setVisibility(View.GONE);
         keyStrip.setBackgroundColor(0x99000000);
 
         addKey(keyStrip, "⌨", v -> showKeyboard(true));
@@ -435,6 +435,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         spawn.addView(drawerAction("+1080p", v -> spawnOutput(1920, 1080)));
         spawn.addView(drawerAction("+1440p", v -> spawnOutput(2560, 1440)));
         drawer.addView(spawn);
+        drawer.addView(drawerAction("+ New window", v -> newWindow()));
         drawer.addView(drawerAction("Hosts", v -> disconnect()));
 
         root.addView(drawer);
@@ -510,6 +511,25 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     void requestOutputs() {
         send(T_LIST_OUTPUTS, "{}".getBytes());
+    }
+
+    /**
+     * Open another panel. The Quest launcher resumes the existing task instead
+     * of starting a second one, so we ask for a new document task ourselves;
+     * the server then hands the new panel a free screen.
+     */
+    void newWindow() {
+        try {
+            Intent i = new Intent(this, QuestHeadActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+            startActivity(i);
+            Log.i(TAG, "requested new window");
+        } catch (Exception e) {
+            Log.e(TAG, "new window failed", e);
+        }
+        closeDrawer();
     }
 
     void selectOutput(String name) {
