@@ -135,13 +135,14 @@ def build_capture_cmd(args, codec: str, width: int, height: int, fps: int, bitra
     os.unlink(path)  # wf-recorder/ffmpeg prompt on overwrite; let them create it
     if codec == "hevc" and args.encoder in ("auto", "vaapi"):
         return (["wf-recorder", "-o", out, "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128",
-                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "-p", "g=60",
+                 "-r", str(fps), "-D", "-p", f"b={bitrate_mbps}M", "-p", "g=60",
                  "--muxer", "hevc", "-f", path], "hevc", path)
     if args.encoder in ("auto", "vaapi"):
         return (["wf-recorder", "-o", out, "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
-                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "-p", "g=60",
+                 "-r", str(fps), "-D", "-p", f"b={bitrate_mbps}M", "-p", "g=60",
                  "--muxer", "h264", "-f", path], "h264", path)
     return (["wf-recorder", "-o", out, "-c", "libx264",
+             "-D",
              "-p", "preset=veryfast", "-p", "tune=zerolatency", "-p", "g=60", "-p", "bf=0",
              "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", path], "h264", path)
 
