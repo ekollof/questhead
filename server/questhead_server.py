@@ -132,12 +132,15 @@ def build_capture_cmd(args, codec: str, width: int, height: int, fps: int, bitra
     fd, path = tempfile.mkstemp(prefix="questhead-", suffix=".h264",
                                 dir=STATE_DIR)
     os.close(fd)
+    os.unlink(path)  # wf-recorder/ffmpeg prompt on overwrite; let them create it
     if codec == "hevc" and args.encoder in ("auto", "vaapi"):
         return (["wf-recorder", "-o", out, "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128",
-                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "hevc", "-f", path], "hevc", path)
+                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "-p", "g=60",
+                 "--muxer", "hevc", "-f", path], "hevc", path)
     if args.encoder in ("auto", "vaapi"):
         return (["wf-recorder", "-o", out, "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
-                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", path], "h264", path)
+                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "-p", "g=60",
+                 "--muxer", "h264", "-f", path], "h264", path)
     return (["wf-recorder", "-o", out, "-c", "libx264",
              "-p", "preset=veryfast", "-p", "tune=zerolatency", "-p", "g=60", "-p", "bf=0",
              "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", path], "h264", path)
@@ -288,6 +291,7 @@ async def handle_client(reader, writer, args):
     input_task = asyncio.create_task(input_loop(reader, args.output))
     pts0 = time.monotonic()
     keyframes = frames = dropped = 0
+    seen_key = False
     cap_file = open(cap_path, "rb") if cap_path else None
     async def read_chunk() -> bytes:
         if cap_file is None:
@@ -308,7 +312,16 @@ async def handle_client(reader, writer, args):
             chunk = await read_chunk()
             if not chunk:
                 break
-            is_key = is_keyframe_annexb(chunk, actual) or frames == 0
+            is_key = is_keyframe_annexb(chunk, actual)
+            if not seen_key:
+                # Never start a decoder mid-GOP: P-frames without their
+                # references decode as green blocks that persist until the
+                # next keyframe. Hold until the first real keyframe (≤2 s
+                # away with g=60).
+                if not is_key:
+                    continue
+                seen_key = True
+                log("first keyframe, streaming")
             pts = int((time.monotonic() - pts0) * 1_000_000)
             # backpressure: skip P-frames when socket backs up
             try:
