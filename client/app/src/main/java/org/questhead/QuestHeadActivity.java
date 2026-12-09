@@ -193,8 +193,9 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             if (idx >= 0) {
                 ByteBuffer bb = decoder.getInputBuffer(idx);
                 bb.clear();
-                bb.put(data, off, Math.min(len, bb.remaining()));
-                decoder.queueInputBuffer(idx, 0, Math.min(len, bb.capacity()),
+                int n = Math.min(len, bb.remaining());
+                bb.put(data, off, n);
+                decoder.queueInputBuffer(idx, 0, n,
                         pts, (flags & 1) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
             }
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();

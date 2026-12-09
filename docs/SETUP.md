@@ -67,11 +67,25 @@ sudo ufw allow 7710/tcp
    Developer mode ON. (One-time; requires a Meta developer account.)
 2. **Connect:** USB-C cable (or Wi-Fi: `adb connect <quest-ip>` after
    enabling Wireless debugging in headset Settings → System → Developer).
-3. **Build + install** (on Omarchy with Android SDK, or grab CI artifact):
+3. **Build + install.** One-time SDK bootstrap (Arch/Omarchy):
+
+```sh
+sudo pacman -S --needed jdk17-openjdk gradle
+mkdir -p ~/.android-sdk/cmdline-tools && cd ~/.android-sdk/cmdline-tools
+curl -sSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+unzip -q -o cmdtools.zip && mv cmdline-tools latest && rm cmdtools.zip
+export ANDROID_HOME=$HOME/.android-sdk ANDROID_SDK_ROOT=$HOME/.android-sdk
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk   # AGP needs 17, not system default
+yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null
+$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+```
+
+Then build + sideload:
 
 ```sh
 cd client
-./gradlew assembleDebug
+export ANDROID_HOME=$HOME/.android-sdk JAVA_HOME=/usr/lib/jvm/java-17-openjdk
+gradle assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
