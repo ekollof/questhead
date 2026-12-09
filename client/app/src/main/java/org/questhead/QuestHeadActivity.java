@@ -141,6 +141,23 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     final Runnable hidePointer = () -> { if (pointer != null) pointer.hide(); };
 
+    // Direct-touch gesture state. Pressing the left button on contact made a
+    // tap-with-a-little-movement drag on the host, so instead: a tap clicks, a
+    // press-and-hold starts a drag, and moving without holding just moves the
+    // pointer (same as hover).
+    boolean btnHeld;
+    long touchDownAt;
+    float downNx, downNy;
+    static final float DRAG_SLOP = 0.02f;   // ~2% of panel width
+    static final long HOLD_MS = 350;
+    final Runnable dragStart = () -> {
+        if (!btnHeld && session != null) {
+            btnHeld = true;
+            sendInput(btn(1, true));
+            Log.i(TAG, "hold -> left button down (drag)");
+        }
+    };
+
     /** One live connection. Only the owning thread touches these. */    static final class Session {
         final Socket sock;
         final DataOutputStream out;
@@ -299,22 +316,44 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                     Log.i(TAG, "touch #" + touches + " at " + x + "," + y
                             + " session=" + (session != null));
                 }
+                touchDownAt = SystemClock.uptimeMillis();
+                downNx = x;
+                downNy = y;
+                btnHeld = false;
                 ui.removeCallbacks(hidePointer);
+                ui.removeCallbacks(dragStart);
+                ui.postDelayed(dragStart, HOLD_MS);
                 pointer.at(x, y);
                 sendInput(move(x, y));
-                // Press on contact and release on lift so drag-and-drop and
-                // press-and-hold behave like a real mouse button.
-                sendInput(btn(1, true));
             } else if (action == MotionEvent.ACTION_MOVE) {
                 ui.removeCallbacks(hidePointer);
                 pointer.at(x, y);
                 sendInput(move(x, y));
+                if (!btnHeld) {
+                    float dx = x - downNx, dy = y - downNy;
+                    if (Math.sqrt(dx * dx + dy * dy) > DRAG_SLOP) {
+                        // Moved before the hold timer: this is pointer motion,
+                        // not a drag, so don't click on release.
+                        ui.removeCallbacks(dragStart);
+                    }
+                }
             } else if (action == MotionEvent.ACTION_UP
                     || action == MotionEvent.ACTION_CANCEL) {
+                ui.removeCallbacks(dragStart);
                 ui.removeCallbacks(hidePointer);
                 ui.postDelayed(hidePointer, 400);
                 sendInput(move(x, y));
-                sendInput(btn(1, false));
+                float dx = x - downNx, dy = y - downNy;
+                boolean moved = Math.sqrt(dx * dx + dy * dy) > DRAG_SLOP;
+                long held = SystemClock.uptimeMillis() - touchDownAt;
+                if (btnHeld) {
+                    btnHeld = false;
+                    sendInput(btn(1, false));
+                    Log.i(TAG, "drag end");
+                } else if (!moved && held < HOLD_MS) {
+                    clickAt(1);
+                }
+                // moved without holding: pointer motion only, no click
             }
             return true;
         });
@@ -923,6 +962,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         if (inputThread != null) inputThread.interrupt();
         inputThread = null;
         outgoing.clear();
+        ui.removeCallbacks(dragStart);
+        if (btnHeld) {
+            btnHeld = false;
+            sendInput(btn(1, false));   // never leave a button stuck down
+        }
         Session s = session;
         session = null;
         if (s != null) s.close();
