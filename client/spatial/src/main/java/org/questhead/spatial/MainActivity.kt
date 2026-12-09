@@ -272,6 +272,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun remove(name: String) {
+        // Close any window streaming it first; otherwise that panel's session
+        // is still holding the output when the delete reaches the server.
+        ScreenRegistry.close(name)
+        android.os.Handler(mainLooper).postDelayed({ removeOnServer(name) }, 350)
+    }
+
+    private fun removeOnServer(name: String) {
         val host = connected ?: return
         withSession(host) { input, out ->
             Proto.write(
@@ -383,31 +390,38 @@ private fun ScreenRow(
     Surface(
         color = if (isOpen) Palette.cardOpen else Palette.card,
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth().clickable { onToggle() },
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier.size(10.dp)
-                    .background(if (isOpen) Palette.accent else Palette.muted, CircleShape),
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    output.name,
-                    fontSize = 17.sp,
-                    color = Palette.text,
-                    fontWeight = FontWeight.Medium,
+            // Only this part opens the screen. Keeping the ✕ outside the
+            // clickable area stops it from also launching a window.
+            Row(
+                modifier = Modifier.weight(1f).clickable { onToggle() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier.size(10.dp)
+                        .background(if (isOpen) Palette.accent else Palette.muted, CircleShape),
                 )
-                Text(
-                    "${output.width}×${output.height}" + if (output.virtual) " · virtual" else "",
-                    fontSize = 13.sp,
-                    color = Palette.muted,
-                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        output.name,
+                        fontSize = 17.sp,
+                        color = Palette.text,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "${output.width}×${output.height}" + if (output.virtual) " · virtual" else "",
+                        fontSize = 13.sp,
+                        color = Palette.muted,
+                    )
+                }
+                if (isOpen) Text("open", fontSize = 13.sp, color = Palette.accent)
             }
-            if (isOpen) Text("open", fontSize = 13.sp, color = Palette.accent)
             if (onRemove != null) {
                 TextButton(onClick = onRemove) { Text("✕", color = Palette.muted) }
             }

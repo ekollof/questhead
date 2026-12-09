@@ -57,7 +57,7 @@ class ScreenActivity : ComponentActivity() {
             finish()
             return
         }
-        ScreenRegistry.add(output)
+        ScreenRegistry.register(output, this)
 
         setContent {
             MaterialTheme {

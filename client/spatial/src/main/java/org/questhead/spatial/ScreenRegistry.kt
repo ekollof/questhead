@@ -10,11 +10,25 @@ import androidx.compose.runtime.mutableStateListOf
 object ScreenRegistry {
     val open = mutableStateListOf<String>()
 
+    private val windows = mutableMapOf<String, ScreenActivity>()
+
     fun add(name: String) {
         if (!open.contains(name)) open.add(name)
     }
 
+    fun register(name: String, activity: ScreenActivity) {
+        windows[name] = activity
+        add(name)
+    }
+
     fun remove(name: String) {
+        open.remove(name)
+        windows.remove(name)
+    }
+
+    /** Finish the window streaming this screen, if one is open. */
+    fun close(name: String) {
+        windows.remove(name)?.finishAndRemoveTask()
         open.remove(name)
     }
 }
