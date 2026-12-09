@@ -765,25 +765,49 @@ async fn ydotool_abs(x: i64, y: i64) {
     .await;
 }
 
-async fn calibrate_pointer() -> Option<Cal> {
-    // Avoid (0,0)/(max) — corners can trigger hot corners or edge gestures.
-    ydotool_abs(100, 100).await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let lo = cursor_pos().await?;
-    ydotool_abs(900, 900).await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let hi = cursor_pos().await?;
-    let ax = (hi.0 - lo.0) as f64 / 800.0;
-    let ay = (hi.1 - lo.1) as f64 / 800.0;
-    if ax.abs() < 0.05 || ay.abs() < 0.05 {
-        log(format!("pointer calibration failed: lo={lo:?} hi={hi:?}"));
-        return None;
+async fn desktop_bounds() -> Option<(i64, i64)> {
+    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().await.ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let (mut w, mut h) = (0i64, 0i64);
+    for m in v.as_array()? {
+        let x = m.get("x")?.as_i64()?;
+        let y = m.get("y")?.as_i64()?;
+        let mw = m.get("width")?.as_i64()?;
+        let mh = m.get("height")?.as_i64()?;
+        w = w.max(x + mw);
+        h = h.max(y + mh);
     }
-    log(format!(
-        "pointer calibration: {:.3}x{:.3} (probe {lo:?} -> {hi:?})",
-        ax, ay
-    ));
-    Some(Cal { ax, bx: lo.0 as f64 - ax * 100.0, ay, by: lo.1 as f64 - ay * 100.0 })
+    Some((w, h))
+}
+
+async fn calibrate_pointer() -> Option<Cal> {
+    let (dw, dh) = desktop_bounds().await.unwrap_or((7680, 1080));
+    // Probe well inside the desktop: a probe that reaches an edge clamps, and a
+    // clamped point ruins the fit (that produced a bogus 1.099 y-slope and put
+    // the cursor in the wrong place).
+    for hi_sent in [400i64, 250, 180] {
+        ydotool_abs(100, 100).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let lo = cursor_pos().await?;
+        ydotool_abs(hi_sent, hi_sent).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let hi = cursor_pos().await?;
+
+        let clamped = hi.0 >= dw - 2 || hi.1 >= dh - 2;
+        let span = (hi_sent - 100) as f64;
+        let ax = (hi.0 - lo.0) as f64 / span;
+        let ay = (hi.1 - lo.1) as f64 / span;
+        if !clamped && ax > 0.1 && ay > 0.1 {
+            log(format!(
+                "pointer calibration: {ax:.3}x{ay:.3} (probe {lo:?} -> {hi:?} @ {hi_sent}, desktop {dw}x{dh})"
+            ));
+            return Some(Cal { ax, bx: lo.0 as f64 - ax * 100.0, ay, by: lo.1 as f64 - ay * 100.0 });
+        }
+        log(format!(
+            "calibration probe {hi_sent} clamped/missed ({lo:?} -> {hi:?}, desktop {dw}x{dh}), retrying smaller"
+        ));
+    }
+    None
 }
 
 async fn inject(
@@ -812,8 +836,8 @@ async fn inject(
             }
             match cal {
                 Some(c) => {
-                    let sx = ((tx as f64 - c.bx) / c.ax).round() as i64;
-                    let sy = ((ty as f64 - c.by) / c.ay).round() as i64;
+                    let sx = (((tx as f64 - c.bx) / c.ax).round() as i64).max(0);
+                    let sy = (((ty as f64 - c.by) / c.ay).round() as i64).max(0);
                     ydotool_abs(sx, sy).await;
                 }
                 None => log(format!("move to {tx},{ty} dropped: no pointer calibration")),
