@@ -40,7 +40,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import metavrx.layout.compose.SpatialScene
 import metavrx.layout.window.compose.SpatialWindow
+import metavrx.layout.window.compose.layout.WindowAnchor
 import metavrx.layout.window.compose.layout.WindowModifier
+import metavrx.layout.window.compose.layout.anchor
+import metavrx.layout.window.compose.layout.offset
 import metavrx.layout.window.compose.layout.size
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -90,9 +93,13 @@ class MainActivity : ComponentActivity() {
 
                 val host = connected
                 if (host != null) {
+                    // Anchored windows: without an anchor every child window is
+                    // placed at the same default spot and they stack on each
+                    // other. Control to the right, screens to the left.
                     SpatialWindow(
                         key = "control",
-                        modifier = WindowModifier.size(440.dp, 660.dp),
+                        modifier = WindowModifier.size(440.dp, 660.dp)
+                            .anchor(WindowAnchor.End),
                     ) {
                         Surface(color = Color(0xFF16161F)) {
                             ControlPanel(
@@ -124,9 +131,12 @@ class MainActivity : ComponentActivity() {
                         // whole point of the spatial client.
                         val widthDp = 1024
                         val heightDp = (widthDp / out.aspect).toInt().coerceIn(220, 1500)
+                        val index = open.indexOf(name).coerceAtLeast(0)
                         SpatialWindow(
                             key = "screen-$name",
-                            modifier = WindowModifier.size(widthDp.dp, heightDp.dp),
+                            modifier = WindowModifier.size(widthDp.dp, heightDp.dp)
+                                .anchor(WindowAnchor.Start)
+                                .offset(0.dp, (index * 56).dp),
                         ) {
                             ScreenWindow(host.address, host.port, name, ::onStreamInfo)
                         }
@@ -319,6 +329,22 @@ private fun HostPicker(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("QuestHead", fontSize = 34.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+
+        if (connected != null) {
+            // Once connected this window stops being a picker and becomes a
+            // short status card, so the scene is not dominated by a dead list.
+            Text(connected.name, fontSize = 16.sp, color = Color(0xFF9EE36A))
+            Text(
+                "Screens open to the left; the Screens panel on the right adds, removes and spawns them.",
+                fontSize = 14.sp,
+                color = Color(0xFFB9B9C6),
+            )
+            if (message.isNotEmpty()) {
+                Text(message, fontSize = 13.sp, color = Color(0xFFFFB86B))
+            }
+            return@Column
+        }
+
         Text(
             "Mirror your Omarchy screens. Each screen opens as its own window, shaped to that screen.",
             fontSize = 15.sp,
@@ -334,15 +360,8 @@ private fun HostPicker(
             Text(message, fontSize = 13.sp, color = Color(0xFFFFB86B))
         }
         for (h in hosts) {
-            Button(
-                onClick = { onConnect(h) },
-                enabled = connected?.name != h.name,
-                modifier = Modifier.width(520.dp),
-            ) {
-                Text(
-                    if (connected?.name == h.name) "${h.name}  ·  connected" else h.name,
-                    fontSize = 15.sp,
-                )
+            Button(onClick = { onConnect(h) }, modifier = Modifier.width(520.dp)) {
+                Text(h.name, fontSize = 15.sp)
             }
         }
     }
