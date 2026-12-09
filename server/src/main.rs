@@ -37,7 +37,7 @@ const T_ERROR: u8 = 0x04;
 const MAX_MSG: u32 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 /// Start dropping (to the next keyframe) above this much queued socket data.
-const BACKLOG_MS_LIMIT: i64 = 100;
+const BACKLOG_MS_LIMIT: i64 = 150;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
@@ -87,7 +87,7 @@ impl Args {
             width: 2560,
             height: 1440,
             fps: 60,
-            bitrate_mbps: 20,
+            bitrate_mbps: 6,
             codec: "auto".into(),
             encoder: "auto".into(),
             output: "HEADLESS-1".into(),
@@ -273,7 +273,7 @@ fn build_capture(
             cmd.extend(
                 [
                     "-c:v", "libx265", "-b:v", &br, "-maxrate", &br, "-bufsize", &br,
-                    "-x265-params", "keyint=60:min-keyint=60:repeat-headers=1",
+                    "-x265-params", "keyint=15:min-keyint=15:repeat-headers=1",
                     "-f", "hevc", "-",
                 ]
                 .map(String::from),
@@ -282,7 +282,7 @@ fn build_capture(
             cmd.extend(
                 [
                     "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                    "-b:v", &br, "-maxrate", &br, "-bufsize", &br, "-g", "60", "-bf", "0",
+                    "-b:v", &br, "-maxrate", &br, "-bufsize", &br, "-g", "15", "-bf", "0",
                     "-pix_fmt", "yuv420p", "-f", "h264", "-",
                 ]
                 .map(String::from),
@@ -311,7 +311,7 @@ fn build_capture(
         cmd.extend(
             [
                 "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
-                "-p", "g=60", "--muxer", "hevc",
+                "-p", "g=15", "--muxer", "hevc",
             ]
             .map(String::from),
         );
@@ -319,7 +319,7 @@ fn build_capture(
         cmd.extend(
             [
                 "-c", "h264_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
-                "-p", "g=60", "--muxer", "h264",
+                "-p", "g=15", "--muxer", "h264",
             ]
             .map(String::from),
         );
@@ -327,7 +327,7 @@ fn build_capture(
         cmd.extend(
             [
                 "-c", "libx264", "-p", "preset=veryfast", "-p", "tune=zerolatency",
-                "-p", "g=60", "-p", "bf=0", "-p", &format!("b={br}"),
+                "-p", "g=15", "-p", "bf=0", "-p", &format!("b={br}"),
                 "--muxer", "h264",
             ]
             .map(String::from),

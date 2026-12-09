@@ -46,7 +46,7 @@ except Exception as e: print('ffmpeg query failed:', e)"
 }
 
 cmd_virtual_on() {
-  local mode="2560x1440@60" pos="" workspace=""
+  local mode="1920x1080@60" pos="" workspace=""
   while [[ $# -gt 0 ]]; do case "$1" in
     --mode) mode="$2"; shift 2;;
     --pos) pos="$2"; shift 2;;
@@ -73,26 +73,34 @@ print(hs[0] if hs else '')")
     [[ -n "$headless" ]] || die "hyprctl did not create a HEADLESS output"
   fi
   echo "headless: $headless → $mode"
+  local xpos
   if [[ -z "$pos" || "$pos" == auto-right ]]; then
-    local right
-    right=$(hyprctl monitors -j | python3 -c "
+    xpos="$(hyprctl monitors -j | python3 -c "
 import json,sys
 ms=json.load(sys.stdin)
 phys=[m for m in ms if 'HEADLESS' not in m['name']]
-print(max((m['x']+m['width'] for m in phys), default=0))")
-    hyprctl keyword monitor "$headless,$mode,${right}x0,1"
+print(max((m['x']+m['width'] for m in phys), default=0))")x0"
   elif [[ "$pos" == auto-left ]]; then
-    hyprctl keyword monitor "$headless,$mode,0x0,1"
+    xpos="0x0"
   else
-    hyprctl keyword monitor "$headless,$mode,$pos,1"
+    xpos="$pos"
   fi
+  # Hyprland 0.57's Lua config provider ignores `keyword monitor`; the Lua
+  # form applies (hl.monitor returns nil, so dispatch prints a harmless error).
+  hyprctl dispatch "hl.monitor({output=\"$headless\", mode=\"$mode\", position=\"$xpos\", scale=1})" 2>/dev/null || true
   echo "$headless" > "$STATE_DIR/headless"
+  echo "$mode" > "$STATE_DIR/mode"
   if [[ -n "$workspace" ]]; then
-    hyprctl dispatch moveworkspacetomonitor "$workspace $headless" 2>/dev/null || true
+    hyprctl dispatch "hl.dsp.workspace.move_to_monitor(\"$workspace\", \"$headless\")" 2>/dev/null \
+      || hyprctl dispatch moveworkspacetomonitor "$workspace $headless" 2>/dev/null || true
     echo "workspace $workspace → $headless"
   fi
-  hyprctl monitors | grep -A2 HEADLESS || true
-  echo "tip: move windows with Super+Shift+Right, or: questhead serve --workspace 8"
+  hyprctl monitors -j | python3 -c "
+import json,sys
+for m in json.load(sys.stdin):
+    if 'HEADLESS' in m['name']:
+        print(f\"  {m['name']} {m['width']}x{m['height']} at {m['x']}x{m['y']} scale {m['scale']}\")"
+  echo "tip: move windows with Super+Shift+Right"
 }
 
 cmd_virtual_off() {
