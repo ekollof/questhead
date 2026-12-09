@@ -84,6 +84,10 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     volatile Session session;
     volatile boolean connecting;
     Thread netThread;
+    Thread inputThread;
+    /** Framed input messages awaiting the socket. Written off the UI thread. */
+    final java.util.concurrent.LinkedBlockingQueue<byte[]> outgoing =
+            new java.util.concurrent.LinkedBlockingQueue<>();
     MediaCodec decoder;
     int viewW = 2560, viewH = 1440;
 
@@ -405,6 +409,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             DataOutputStream out = new DataOutputStream(sock.getOutputStream());
             s = new Session(sock, out);
             session = s;
+            outgoing.clear();
+            startInputWriter();
 
             JSONObject hello = new JSONObject();
             hello.put("proto", 1);
@@ -536,16 +542,56 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         out.flush();
     }
 
+    /** Frame a message. Pure CPU, safe on any thread. */
+    static byte[] frame(int type, byte[] p) {
+        byte[] buf = new byte[5 + p.length];
+        buf[0] = (byte) type;
+        int n = p.length;
+        buf[1] = (byte) (n & 0xff);
+        buf[2] = (byte) ((n >> 8) & 0xff);
+        buf[3] = (byte) ((n >> 16) & 0xff);
+        buf[4] = (byte) ((n >> 24) & 0xff);
+        System.arraycopy(p, 0, buf, 5, n);
+        return buf;
+    }
+
+    /**
+     * Queue an input message. Socket writes MUST NOT happen here: this is
+     * called from touch handlers and buttons on the UI thread, and Android
+     * throws NetworkOnMainThreadException for that.
+     */
     void send(int type, byte[] p) {
-        Session s = session;
-        if (s == null) return;
-        try {
-            synchronized (s) {
-                sendNow(s.out, type, p);
+        if (session == null) return;
+        if (outgoing.size() > 512) outgoing.poll();   // never grow unbounded
+        outgoing.offer(frame(type, p));
+    }
+
+    /** Single writer thread: preserves event order and keeps I/O off the UI. */
+    void startInputWriter() {
+        if (inputThread != null && inputThread.isAlive()) return;
+        inputThread = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    byte[] msg = outgoing.take();
+                    Session s = session;
+                    if (s == null) continue;
+                    try {
+                        synchronized (s) {
+                            s.out.write(msg);
+                            s.out.flush();
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "input write failed: " + e);
+                        return;
+                    }
+                }
+            } catch (InterruptedException ignored) {
+            } finally {
+                Log.i(TAG, "input writer stopped");
             }
-        } catch (Exception e) {
-            Log.w(TAG, "input send failed: " + e);
-        }
+        }, "questhead-input");
+        inputThread.setDaemon(true);
+        inputThread.start();
     }
 
     void sendInput(JSONObject o) {
@@ -574,6 +620,9 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     void cleanup() {
         if (netThread != null) netThread.interrupt();
+        if (inputThread != null) inputThread.interrupt();
+        inputThread = null;
+        outgoing.clear();
         Session s = session;
         session = null;
         if (s != null) s.close();
