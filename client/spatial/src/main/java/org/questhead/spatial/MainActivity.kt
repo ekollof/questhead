@@ -8,18 +8,25 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -29,7 +36,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,10 +62,9 @@ import java.util.concurrent.Executors
 /**
  * Spatial QuestHead: one correctly-shaped window per mirrored screen.
  *
- * The main window is the host picker; the control window lists every screen the
- * server can stream, spawns new ones, and shows the live stream settings. Each
- * open screen gets its own window sized to that screen's aspect ratio, which is
- * what keeps a 21:9 monitor from arriving letterboxed.
+ * The main window is the control panel (host picker first, then the screens
+ * list); every open screen gets its own window sized to that screen's aspect
+ * ratio, which is what keeps a 21:9 monitor from arriving letterboxed.
  */
 class MainActivity : ComponentActivity() {
 
@@ -82,18 +87,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             SpatialScene(theme = { content -> MaterialTheme { content() } }) {
-                Surface(color = Color(0xFF12121A)) {
+                Surface(color = Palette.bg) {
                     val host = connected
                     if (host == null) {
-                        HostPicker(
-                            hosts = hosts,
-                            message = message,
-                            onConnect = { connect(it) },
-                        )
+                        HostPicker(hosts, message, ::connect)
                     } else {
-                        // The main window is the control panel: one fewer window
-                        // to collide with, and it is the one window the shell
-                        // always places in front of the user.
                         ControlPanel(
                             host = host,
                             outputs = outputs,
@@ -121,8 +119,8 @@ class MainActivity : ComponentActivity() {
                 if (host != null) {
                     for (name in open.toList()) {
                         val out = outputs.firstOrNull { it.name == name } ?: continue
-                        // 1024dp wide, height from the real aspect: this is the
-                        // whole point of the spatial client.
+                        // 1024dp wide, height from the real aspect: the whole
+                        // point of the spatial client.
                         val widthDp = 1024
                         val heightDp = (widthDp / out.aspect).toInt().coerceIn(220, 1500)
                         val index = open.indexOf(name).coerceAtLeast(0)
@@ -130,11 +128,12 @@ class MainActivity : ComponentActivity() {
                             key = "screen-$name",
                             modifier = WindowModifier.size(widthDp.dp, heightDp.dp)
                                 .anchor(WindowAnchor.Start)
-                                // Start aligns edges, it does not place beside:
-                                // shift left by the window width so the screen
-                                // clears the control panel, and cascade down.
+                                // Measured empirically: offsets run opposite to
+                                // the assumption, so negative x places the
+                                // screen to the right of the control panel,
+                                // clear of it. Screens cascade downwards.
                                 .offset(
-                                    -(widthDp + 80).dp,
+                                    -(widthDp + 600).dp,
                                     (index * (heightDp + 80)).dp,
                                 ),
                         ) {
@@ -184,8 +183,6 @@ class MainActivity : ComponentActivity() {
                     }
 
                     override fun onServiceResolved(si: NsdServiceInfo) {
-                        // One host resolves to many addresses; prefer IPv4 but
-                        // accept IPv6 (the server is dual-stack).
                         val candidates = ArrayList<InetAddress>()
                         if (android.os.Build.VERSION.SDK_INT >= 34) {
                             runCatching { candidates.addAll(si.hostAddresses) }
@@ -224,7 +221,6 @@ class MainActivity : ComponentActivity() {
 
     // ---- server conversations --------------------------------------------
 
-    /** Opens a short control connection, runs [block], always closes. */
     private fun withSession(host: Host, block: (DataInputStream, DataOutputStream) -> Unit) {
         io.execute {
             try {
@@ -248,7 +244,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Reads until an outputs list arrives, or the stream ends. */
     private fun readOutputs(input: DataInputStream): Pair<List<Proto.Output>, String>? {
         while (true) {
             val msg = Proto.read(input) ?: return null
@@ -282,18 +277,18 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshOutputs() {
         val host = connected ?: return
-        withSession(host) { input, _ ->
-            applyOutputs(readOutputs(input))
-        }
+        withSession(host) { input, _ -> applyOutputs(readOutputs(input)) }
     }
 
     private fun spawn(width: Int, height: Int) {
         val host = connected ?: return
         busy = true
         withSession(host) { input, out ->
-            Proto.write(out, Proto.T_SPAWN_OUTPUT,
+            Proto.write(
+                out, Proto.T_SPAWN_OUTPUT,
                 JSONObject().put("width", width).put("height", height)
-                    .toString().toByteArray())
+                    .toString().toByteArray(),
+            )
             applyOutputs(readOutputs(input))
         }
     }
@@ -301,8 +296,10 @@ class MainActivity : ComponentActivity() {
     private fun remove(name: String) {
         val host = connected ?: return
         withSession(host) { input, out ->
-            Proto.write(out, Proto.T_REMOVE_OUTPUT,
-                JSONObject().put("name", name).toString().toByteArray())
+            Proto.write(
+                out, Proto.T_REMOVE_OUTPUT,
+                JSONObject().put("name", name).toString().toByteArray(),
+            )
             applyOutputs(readOutputs(input))
         }
     }
@@ -314,37 +311,127 @@ class MainActivity : ComponentActivity() {
 
 // ---- UI ---------------------------------------------------------------------
 
-/** A server on the network. File-scoped so the composables can take one. */
 private data class Host(val name: String, val address: String, val port: Int)
 
+private object Palette {
+    val bg = Color(0xFF111118)
+    val card = Color(0xFF23232F)
+    val cardOpen = Color(0xFF1B3A31)
+    val line = Color(0xFF33333F)
+    val text = Color(0xFFF6F6FB)
+    val muted = Color(0xFF9C9CAD)
+    val accent = Color(0xFF9EE36A)
+    val warn = Color(0xFFFFB86B)
+}
+
 @Composable
-private fun HostPicker(
-    hosts: List<Host>,
-    message: String,
-    onConnect: (Host) -> Unit,
-) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(40.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("QuestHead", fontSize = 34.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+private fun SectionLabel(text: String) {
+    Text(
+        text,
+        fontSize = 12.sp,
+        color = Palette.muted,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 1.4.sp,
+        modifier = Modifier.padding(top = 8.dp),
+    )
+}
+
+@Composable
+private fun Chip(text: String) {
+    Surface(color = Color(0xFF23232F), shape = RoundedCornerShape(8.dp)) {
         Text(
-            "Mirror your Omarchy screens. Each screen opens as its own window, shaped to that screen.",
-            fontSize = 15.sp,
-            color = Color(0xFFB9B9C6),
-        )
-        Text(
-            if (hosts.isEmpty()) "Looking for hosts on the network…" else "${hosts.size} host(s) found",
+            text,
             fontSize = 13.sp,
-            color = Color(0xFF8C8C9A),
-            modifier = Modifier.padding(top = 8.dp),
+            color = Color(0xFFD6D6E2),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
         )
-        if (message.isNotEmpty()) {
-            Text(message, fontSize = 13.sp, color = Color(0xFFFFB86B))
+    }
+}
+
+@Composable
+private fun HostPicker(hosts: List<Host>, message: String, onConnect: (Host) -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("QuestHead", fontSize = 30.sp, fontWeight = FontWeight.SemiBold, color = Palette.text)
+        Text(
+            "Mirror your Omarchy screens. Each screen opens in its own window, shaped to that screen.",
+            fontSize = 14.sp,
+            color = Palette.muted,
+        )
+        Spacer(Modifier.height(8.dp))
+
+        SectionLabel("HOSTS")
+        if (hosts.isEmpty()) {
+            Text("Looking for hosts on the network…", fontSize = 13.sp, color = Palette.muted)
         }
         for (h in hosts) {
-            Button(onClick = { onConnect(h) }, modifier = Modifier.width(520.dp)) {
-                Text(h.name, fontSize = 15.sp)
+            Surface(
+                color = Palette.card,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().clickable { onConnect(h) },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.size(10.dp)
+                            .background(Palette.accent, CircleShape),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(h.name, fontSize = 16.sp, color = Palette.text)
+                        Text("${h.address}:${h.port}", fontSize = 12.sp, color = Palette.muted)
+                    }
+                    Text("connect", fontSize = 13.sp, color = Palette.accent)
+                }
+            }
+        }
+        if (message.isNotEmpty()) {
+            Text(message, fontSize = 13.sp, color = Palette.warn)
+        }
+    }
+}
+
+@Composable
+private fun ScreenRow(
+    output: Proto.Output,
+    isOpen: Boolean,
+    onToggle: () -> Unit,
+    onRemove: (() -> Unit)?,
+) {
+    Surface(
+        color = if (isOpen) Palette.cardOpen else Palette.card,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().clickable { onToggle() },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(10.dp)
+                    .background(if (isOpen) Palette.accent else Palette.muted, CircleShape),
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    output.name,
+                    fontSize = 17.sp,
+                    color = Palette.text,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    "${output.width}×${output.height}" + if (output.virtual) " · virtual" else "",
+                    fontSize = 13.sp,
+                    color = Palette.muted,
+                )
+            }
+            if (isOpen) Text("open", fontSize = 13.sp, color = Palette.accent)
+            if (onRemove != null) {
+                TextButton(onClick = onRemove) { Text("✕", color = Palette.muted) }
             }
         }
     }
@@ -365,58 +452,73 @@ private fun ControlPanel(
     onDisconnect: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxSize().padding(26.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("Screens", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-        Text(host.name, fontSize = 12.sp, color = Color(0xFF8C8C9A))
-        Text(
-            info?.let { "${it.codec.uppercase()} ${it.width}×${it.height} · ${it.fps} fps · ${it.bitrate} Mbps" }
-                ?: "pick a screen to start streaming",
-            fontSize = 12.sp,
-            color = Color(0xFFB9B9C6),
-        )
-        if (message.isNotEmpty()) {
-            Text(message, fontSize = 12.sp, color = Color(0xFFFFB86B))
-        }
+        Text("QuestHead", fontSize = 13.sp, color = Palette.muted)
+        Text(host.name, fontSize = 26.sp, fontWeight = FontWeight.SemiBold, color = Palette.text)
 
-        for (o in outputs) {
-            val isOpen = open.contains(o.name)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Button(
-                    onClick = { onToggle(o.name) },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isOpen) Color(0xFF2E7D6B) else Color(0xFF2A2A38),
-                    ),
-                ) {
-                    Text(
-                        "${o.name}   ${o.width}×${o.height}${if (o.virtual) "   virtual" else ""}",
-                        fontSize = 13.sp,
-                    )
-                }
-                if (o.virtual) {
-                    TextButton(onClick = { onRemove(o.name) }) { Text("✕") }
-                }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (info != null) {
+                Chip(info.codec.uppercase())
+                Chip("${info.width}×${info.height}")
+                Chip("${info.fps} fps")
+                Chip("${info.bitrate} Mbps")
+            } else {
+                Chip("not streaming yet")
             }
         }
 
-        Text("New screen", fontSize = 12.sp, color = Color(0xFF8C8C9A))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { onSpawn(1920, 1080) }, enabled = !busy) { Text("16:9") }
-            OutlinedButton(onClick = { onSpawn(2560, 1080) }, enabled = !busy) { Text("21:9") }
-            OutlinedButton(onClick = { onSpawn(3840, 1080) }, enabled = !busy) { Text("32:9") }
-            OutlinedButton(onClick = { onSpawn(1080, 1440) }, enabled = !busy) { Text("3:4") }
+        HorizontalDivider(color = Palette.line, modifier = Modifier.padding(vertical = 6.dp))
+
+        SectionLabel("SCREENS")
+        if (outputs.isEmpty()) {
+            Text("No screens reported yet.", fontSize = 13.sp, color = Palette.muted)
+        }
+        for (o in outputs) {
+            ScreenRow(
+                output = o,
+                isOpen = open.contains(o.name),
+                onToggle = { onToggle(o.name) },
+                onRemove = if (o.virtual) {
+                    { onRemove(o.name) }
+                } else {
+                    null
+                },
+            )
         }
 
+        SectionLabel("NEW SCREEN")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onRefresh, enabled = !busy) { Text("Refresh") }
-            OutlinedButton(onClick = onDisconnect) { Text("Disconnect") }
+            AspectButton("16:9", busy) { onSpawn(1920, 1080) }
+            AspectButton("21:9", busy) { onSpawn(2560, 1080) }
+            AspectButton("32:9", busy) { onSpawn(3840, 1080) }
+            AspectButton("3:4", busy) { onSpawn(1080, 1440) }
         }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+            OutlinedButton(onClick = onRefresh, enabled = !busy) { Text("Refresh") }
+            OutlinedButton(
+                onClick = onDisconnect,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Palette.muted),
+            ) { Text("Disconnect") }
+        }
+
+        if (message.isNotEmpty()) {
+            Text(message, fontSize = 12.sp, color = Palette.warn)
+        }
+    }
+}
+
+@Composable
+private fun AspectButton(label: String, busy: Boolean, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = !busy,
+        modifier = Modifier.width(88.dp),
+        shape = RoundedCornerShape(10.dp),
+    ) {
+        Text(label, fontSize = 14.sp)
     }
 }
 
