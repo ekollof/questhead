@@ -3,7 +3,7 @@
 ## Host (Omarchy)
 
 ```sh
-sudo pacman -S --needed wf-recorder ffmpeg avahi android-tools ydotool
+./install.sh --yes      # packages, avahi, ydotoold, firewall, systemd unit
 ./questhead doctor
 ```
 
@@ -45,11 +45,11 @@ Move windows onto it: `Super+Shift+Right`, or pin a workspace:
 First real run: grant screen-share if the portal asks (remembered after).
 Logs in `~/.local/share/questhead/logs/`.
 
-Start on login (waits for receiver):
+Start on login (opt-in — installed by `./install.sh`, disabled by default
+since encoding with no Quest connected wastes CPU/GPU):
 
 ```sh
-systemctl --user enable --now "questhead@$(hostname)-omarchy.service"
-# backed by systemd/questhead@.service; instance name = advertised mDNS name
+systemctl --user enable --now questhead.service
 ```
 
 ### Firewall (same LAN only)

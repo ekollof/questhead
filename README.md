@@ -34,8 +34,8 @@ Omarchy/Hyprland-native version.
 ## Quick start
 
 ```sh
-# host deps (Omarchy/Arch)
-sudo pacman -S --needed wf-recorder ffmpeg avahi android-tools ydotool
+# prepare this Omarchy host (packages, avahi, ydotoold, firewall, unit)
+./install.sh --yes
 
 # 1. check host
 ./questhead doctor
@@ -74,13 +74,15 @@ questhead logs                 tail server log
 ## Layout
 
 ```
+install.sh                 prepare Omarchy (packages, services, firewall, unit)
 questhead                  CLI
 PROTOCOL.md                wire protocol (v1)
 server/questhead_server.py host server (virtual display + capture + stream)
 client/                    QuestHead APK (NsdManager + MediaCodec, no deps)
 docs/SETUP.md              host + Quest setup, sideloading, troubleshooting
 docs/RESEARCH.md           why not the built-in Virtual Display
-systemd/questhead@.service login unit template
+systemd/questhead@.service login unit template (install.sh renders it
+  to ~/.config/systemd/user/questhead.service with the real repo path)
 ```
 
 ## Status / gaps (honest)

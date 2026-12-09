@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# %i = advertised mDNS name; server re-resolves per connection.
-ExecStart=%h/Work/questhead/questhead serve
+# Installed by install.sh, which substitutes @REPO@ with the checkout path.
+ExecStart=@REPO@/questhead serve
 Restart=on-failure
 RestartSec=5
 
