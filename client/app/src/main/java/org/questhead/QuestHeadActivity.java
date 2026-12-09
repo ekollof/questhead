@@ -169,10 +169,23 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         back.setText("← hosts");
         back.setVisibility(View.GONE);
         back.setOnClickListener(v -> disconnect());
+
+        // The pointer ring must share the video view's coordinate space, not
+        // the whole window (status text above and the key strip below offset
+        // and rescale it otherwise).
+        FrameLayout surfaceBox = new FrameLayout(this);
+        surfaceBox.addView(surface, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        pointer = new PointerOverlay(this);
+        pointer.setClickable(false);
+        pointer.setFocusable(false);
+        surfaceBox.addView(pointer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         content.addView(status);
         content.addView(list);
         content.addView(back);
-        content.addView(surface, new LinearLayout.LayoutParams(
+        content.addView(surfaceBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // ---- keyboard / shortcut strip (only while streaming) ----
@@ -200,11 +213,6 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         stripLp.gravity = Gravity.BOTTOM;
         root.addView(content, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        pointer = new PointerOverlay(this);
-        pointer.setClickable(false);
-        pointer.setFocusable(false);
-        root.addView(pointer, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(keyStrip, stripLp);
 
