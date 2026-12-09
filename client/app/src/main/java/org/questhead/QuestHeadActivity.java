@@ -78,6 +78,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     Button back;
     ListView list;
     LinearLayout keyStrip;
+    FrameLayout keyBar;
     EditText keySink;
     final Set<Integer> heldMods = new LinkedHashSet<>();
     String lastTyped = "";
@@ -204,6 +205,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         addKey(keyStrip, "↑", v -> { sendKey(K_UP); });
         addKey(keyStrip, "↓", v -> { sendKey(K_DOWN); });
         addKey(keyStrip, "→", v -> { sendKey(K_RIGHT); });
+        // Explicit buttons: a ray pointer cannot express a second/third mouse
+        // button, and two-finger taps on a panel are unreliable.
+        addKey(keyStrip, "L", v -> clickAt(1));
+        addKey(keyStrip, "M", v -> clickAt(2));
+        addKey(keyStrip, "R", v -> clickAt(3));
         addModifier(keyStrip, "Ctrl", K_CTRL);
         addModifier(keyStrip, "Alt", K_ALT);
         addModifier(keyStrip, "Super", K_SUPER);
@@ -212,9 +218,18 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         FrameLayout.LayoutParams stripLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         stripLp.gravity = Gravity.BOTTOM;
+        // Scrollable so added buttons can never push the strip off-screen.
+        android.widget.HorizontalScrollView stripScroll =
+                new android.widget.HorizontalScrollView(this);
+        stripScroll.setHorizontalScrollBarEnabled(false);
+        stripScroll.addView(keyStrip);
+        keyBar = new FrameLayout(this);
+        keyBar.setVisibility(View.GONE);
+        keyBar.addView(stripScroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
         root.addView(content, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        root.addView(keyStrip, stripLp);
+        root.addView(keyBar, stripLp);
 
         // Invisible text sink: gaining focus makes Horizon OS show its own
         // keyboard (layout, voice, dictation all handled by the platform).
@@ -284,22 +299,53 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                     Log.i(TAG, "touch #" + touches + " at " + x + "," + y
                             + " session=" + (session != null));
                 }
-            }
-            // Local cursor: instant feedback regardless of stream latency.
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
                 ui.removeCallbacks(hidePointer);
                 pointer.at(x, y);
                 sendInput(move(x, y));
-            } else if (action == MotionEvent.ACTION_UP) {
-                // Linger briefly so taps still give visual feedback.
+                // Press on contact and release on lift so drag-and-drop and
+                // press-and-hold behave like a real mouse button.
+                sendInput(btn(1, true));
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                ui.removeCallbacks(hidePointer);
+                pointer.at(x, y);
+                sendInput(move(x, y));
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
                 ui.removeCallbacks(hidePointer);
                 ui.postDelayed(hidePointer, 400);
                 sendInput(move(x, y));
-                sendInput(btn(1, true));
                 sendInput(btn(1, false));
             }
             return true;
         });
+
+        // Hover (controller ray / hand pointer entering the panel): move the
+        // host pointer without requiring a press. Without this you had to
+        // click-and-hold just to move at all.
+        final long[] lastHover = {0};
+        View.OnHoverListener hover = (v, e) -> {
+            if (e.getEventTime() == lastHover[0]) return true;
+            lastHover[0] = e.getEventTime();
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_HOVER_EXIT) {
+                ui.removeCallbacks(hidePointer);
+                ui.postDelayed(hidePointer, 800);
+                return true;
+            }
+            if (action != MotionEvent.ACTION_HOVER_ENTER
+                    && action != MotionEvent.ACTION_HOVER_MOVE) {
+                return true;
+            }
+            float x = e.getX() / Math.max(1, v.getWidth());
+            float y = e.getY() / Math.max(1, v.getHeight());
+            ui.removeCallbacks(hidePointer);
+            pointer.at(x, y);
+            sendInput(move(x, y));
+            if (action == MotionEvent.ACTION_HOVER_ENTER) Log.i(TAG, "hover enter");
+            return true;
+        };
+        surface.setOnHoverListener(hover);
+        surfaceBox.setOnHoverListener(hover);
 
         startDiscovery();
     }
@@ -549,8 +595,14 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         if (!added.isEmpty()) sendWithMods(() -> sendInput(text(added)));
     }
 
-    void sendKey(int code) {
-        sendWithMods(() -> {
+    /** Press and release one mouse button at the current pointer position. */
+    void clickAt(int button) {
+        sendInput(btn(button, true));
+        sendInput(btn(button, false));
+        Log.i(TAG, "click button " + button);
+    }
+
+    void sendKey(int code) {        sendWithMods(() -> {
             try {
                 sendInput(new JSONObject().put("t", "key").put("code", code).put("down", true));
                 sendInput(new JSONObject().put("t", "key").put("code", code).put("down", false));
@@ -689,7 +741,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                 status.setText(fcfg.toString());
                 surface.setVisibility(View.VISIBLE);
                 back.setVisibility(View.VISIBLE);
-                keyStrip.setVisibility(View.VISIBLE);
+                keyBar.setVisibility(View.VISIBLE);
             });
 
             // MediaCodec must be configured with a live Surface or it renders
