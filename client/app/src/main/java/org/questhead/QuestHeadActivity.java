@@ -66,7 +66,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     static final int T_HELLO = 0x10, T_CONFIG = 0x01, T_VIDEO = 0x02,
             T_INPUT = 0x11, T_REFUSE = 0x18, T_ERROR = 0x04;
     static final int T_LIST_OUTPUTS = 0x20, T_OUTPUTS = 0x21,
-            T_SELECT_OUTPUT = 0x22, T_SPAWN_OUTPUT = 0x23, T_REMOVE_OUTPUT = 0x24;
+            T_SELECT_OUTPUT = 0x22, T_SPAWN_OUTPUT = 0x23, T_REMOVE_OUTPUT = 0x24,
+            T_RESIZE_OUTPUT = 0x25;
 
     // Linux evdev codes (the server forwards them to ydotool verbatim).
     static final int K_ESC = 1, K_TAB = 15, K_ENTER = 28, K_BACKSPACE = 14;
@@ -90,6 +91,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     Button menuButton;
     boolean drawerOpen;
     String currentOutput = "";
+    boolean currentIsVirtual;
     EditText keySink;
     final Set<Integer> heldMods = new LinkedHashSet<>();
     String lastTyped = "";
@@ -516,7 +518,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         spawn.addView(drawerAction("+32:9", v -> spawnOutput(3840, 1080)));
         spawn.addView(drawerAction("+3:4", v -> spawnOutput(1080, 1440)));
         drawer.addView(spawn);
-        drawer.addView(drawerAction("+ Fit window", v -> spawnOutputForWindow()));
+        drawer.addView(drawerAction("Fit window", v -> fitWindow()));
         drawer.addView(drawerAction("+ New window", v -> newWindow()));
         drawer.addView(drawerAction("Hosts", v -> disconnect()));
 
@@ -581,6 +583,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             int h = out.optInt("height");
             boolean virt = "virtual".equals(out.optString("kind"));
             boolean active = name.equals(currentOutput);
+            if (active) currentIsVirtual = virt;
 
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -636,6 +639,44 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         } catch (Exception ignored) {
         }
         closeDrawer();
+    }
+
+    /**
+     * Fit the screen you are watching to this window.
+     *
+     * A virtual screen's mode can be changed, so we resize it in place and keep
+     * streaming. A physical monitor's mode is its own, so there we create a
+     * matching virtual screen instead of silently doing nothing.
+     */
+    void fitWindow() {
+        int boxW = (surfaceBox != null && surfaceBox.getWidth() > 0)
+                ? surfaceBox.getWidth() : 1280;
+        int boxH = (surfaceBox != null && surfaceBox.getHeight() > 0)
+                ? surfaceBox.getHeight() : 720;
+        double aspect = (double) boxW / (double) boxH;
+        int h = 1080;
+        int w = (int) Math.round(h * aspect);
+        w = Math.max(320, Math.min(3840, (w / 8) * 8));
+        h = (h / 8) * 8;
+        Log.i(TAG, "fit window " + w + "x" + h + " virtual=" + currentIsVirtual
+                + " current=" + currentOutput);
+        if (currentIsVirtual && currentOutput != null && !currentOutput.isEmpty()) {
+            resizeOutput(currentOutput, w, h);
+        } else {
+            spawnOutput(w, h);
+        }
+        closeDrawer();
+    }
+
+    void resizeOutput(String name, int w, int h) {
+        try {
+            send(T_RESIZE_OUTPUT,
+                    new JSONObject().put("name", name)
+                            .put("width", w).put("height", h)
+                            .toString().getBytes("UTF-8"));
+            Log.i(TAG, "resize output " + name + " -> " + w + "x" + h);
+        } catch (Exception ignored) {
+        }
     }
 
     void spawnOutput(int w, int h) {

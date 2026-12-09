@@ -39,6 +39,7 @@ const T_OUTPUTS: u8 = 0x21;
 const T_SELECT_OUTPUT: u8 = 0x22;
 const T_SPAWN_OUTPUT: u8 = 0x23;
 const T_REMOVE_OUTPUT: u8 = 0x24;
+const T_RESIZE_OUTPUT: u8 = 0x25;
 
 const MAX_MSG: u32 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -412,6 +413,7 @@ enum Cmd {
     Select(String),
     Spawn(u32, u32),
     Remove(String),
+    Resize(String, u32, u32),
 }
 
 struct Capture {
@@ -1123,6 +1125,16 @@ async fn input_loop(
                 }
                 continue;
             }
+            T_RESIZE_OUTPUT => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                    if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                        let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(1920) as u32;
+                        let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(1080) as u32;
+                        let _ = tx.send(Ev::Cmd(Cmd::Resize(name.to_string(), w, h))).await;
+                    }
+                }
+                continue;
+            }
             _ => {}
         }
 
@@ -1440,6 +1452,50 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                             log(format!("removed {name}"));
                         } else {
                             log(format!("could not remove {name}"));
+                        }
+                    }
+                    Cmd::Resize(name, w, h) => {
+                        let outs = read_monitors().await;
+                        match outs.iter().find(|o| o.name == name) {
+                            Some(o) if o.is_virtual() => {
+                                log(format!("resize {name} to {w}x{h}"));
+                                let lua = format!(
+                                    "hl.monitor({{output=\"{name}\", mode=\"{w}x{h}@60\", position=\"{}x0\", scale=1}})",
+                                    o.x
+                                );
+                                let _ = Command::new("hyprctl")
+                                    .args(["dispatch", &lua])
+                                    .output()
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                if name == current {
+                                    cap.shutdown().await;
+                                    let g = query_output(&current);
+                                    let (gw, gh) =
+                                        g.map(|g| (g.width, g.height)).unwrap_or((w, h));
+                                    *geom_shared.lock().unwrap() = g;
+                                    splitter = AnnexB::new(codec);
+                                    st.seen_key = false;
+                                    st.need_key = true;
+                                    if send_msg(st.wr, T_CONFIG, cfg_json(gw, gh).as_bytes())
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    generation += 1;
+                                    let cmdline =
+                                        build_capture(&args, codec, gw, gh, &current);
+                                    log(format!("capture: {}", cmdline.join(" ")));
+                                    if let Ok(c) =
+                                        spawn_capture(&cmdline, tx.clone(), generation).await
+                                    {
+                                        cap = c;
+                                    }
+                                }
+                            }
+                            Some(_) => log(format!("resize refused: {name} is a physical output")),
+                            None => log(format!("resize: no such output {name}")),
                         }
                     }
                 }
