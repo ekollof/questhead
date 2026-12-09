@@ -79,10 +79,14 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     ArrayAdapter<String> adapter;
     TextView status;
     SurfaceView surface;
-    Button back;
     ListView list;
     LinearLayout keyStrip;
     FrameLayout keyBar;
+    LinearLayout drawer;
+    LinearLayout drawerScreens;
+    Button menuButton;
+    boolean drawerOpen;
+    String currentOutput = "";
     EditText keySink;
     final Set<Integer> heldMods = new LinkedHashSet<>();
     String lastTyped = "";
@@ -189,10 +193,6 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
         surface.setVisibility(View.GONE);
-        back = new Button(this);
-        back.setText("← hosts");
-        back.setVisibility(View.GONE);
-        back.setOnClickListener(v -> disconnect());
 
         // The pointer ring must share the video view's coordinate space, not
         // the whole window (status text above and the key strip below offset
@@ -208,7 +208,6 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
         content.addView(status);
         content.addView(list);
-        content.addView(back);
         content.addView(surfaceBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -253,6 +252,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         root.addView(content, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(keyBar, stripLp);
+        buildDrawer(root);
 
         // Invisible text sink: gaining focus makes Horizon OS show its own
         // keyboard (layout, voice, dictation all handled by the platform).
@@ -393,6 +393,153 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         surfaceBox.setOnHoverListener(hover);
 
         startDiscovery();
+    }
+
+    // ---- slide-out menu -----------------------------------------------------
+
+    /**
+     * Right-edge drawer: pick which screen to mirror, spawn a new virtual one,
+     * delete one, or go back to the host picker. Replaces the old back button,
+     * which sat in an awkward corner.
+     */
+    void buildDrawer(FrameLayout root) {
+        int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.46f);
+        drawer = new LinearLayout(this);
+        drawer.setOrientation(LinearLayout.VERTICAL);
+        drawer.setBackgroundColor(0xF0121218);
+        drawer.setPadding(16, 16, 16, 16);
+        FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(w, FrameLayout.LayoutParams.MATCH_PARENT);
+        lp.gravity = Gravity.END;
+        drawer.setLayoutParams(lp);
+        drawer.setTranslationX(w);
+        drawer.setVisibility(View.GONE);
+
+        TextView title = new TextView(this);
+        title.setText("SCREENS");
+        title.setTextSize(13f);
+        title.setAlpha(0.7f);
+        title.setPadding(0, 0, 0, 10);
+        drawer.addView(title);
+
+        ScrollView sc = new ScrollView(this);
+        drawerScreens = new LinearLayout(this);
+        drawerScreens.setOrientation(LinearLayout.VERTICAL);
+        sc.addView(drawerScreens);
+        drawer.addView(sc, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout spawn = new LinearLayout(this);
+        spawn.setOrientation(LinearLayout.HORIZONTAL);
+        spawn.addView(drawerAction("+720p", v -> spawnOutput(1280, 720)));
+        spawn.addView(drawerAction("+1080p", v -> spawnOutput(1920, 1080)));
+        spawn.addView(drawerAction("+1440p", v -> spawnOutput(2560, 1440)));
+        drawer.addView(spawn);
+        drawer.addView(drawerAction("Hosts", v -> disconnect()));
+
+        root.addView(drawer);
+
+        menuButton = new Button(this);
+        menuButton.setText("☰");
+        menuButton.setTextSize(16f);
+        menuButton.setAlpha(0.8f);
+        menuButton.setVisibility(View.GONE);
+        menuButton.setOnClickListener(v -> toggleDrawer());
+        FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        mlp.gravity = Gravity.TOP | Gravity.START;
+        mlp.setMargins(6, 6, 6, 6);
+        root.addView(menuButton, mlp);
+    }
+
+    Button drawerAction(String label, View.OnClickListener cb) {
+        Button b = chip(label);
+        b.setTextSize(11f);
+        b.setOnClickListener(cb);
+        return b;
+    }
+
+    void toggleDrawer() {
+        if (drawer == null) return;
+        int w = drawer.getWidth() > 0 ? drawer.getWidth()
+                : (int) (getResources().getDisplayMetrics().widthPixels * 0.46f);
+        if (!drawerOpen) {
+            drawerOpen = true;
+            drawer.setVisibility(View.VISIBLE);
+            drawer.animate().translationX(0f).setDuration(160).start();
+            requestOutputs();
+        } else {
+            drawerOpen = false;
+            drawer.animate().translationX(w).setDuration(140)
+                    .withEndAction(() -> drawer.setVisibility(View.GONE)).start();
+        }
+    }
+
+    void closeDrawer() {
+        if (drawerOpen) toggleDrawer();
+    }
+
+    /** Replace the drawer list with the server's current outputs. */
+    void updateOutputs(JSONObject o) {
+        currentOutput = o.optString("current", currentOutput);
+        org.json.JSONArray arr = o.optJSONArray("outputs");
+        if (drawerScreens == null || arr == null) return;
+        drawerScreens.removeAllViews();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject out = arr.optJSONObject(i);
+            if (out == null) continue;
+            final String name = out.optString("name", "?");
+            int w = out.optInt("width");
+            int h = out.optInt("height");
+            boolean virt = "virtual".equals(out.optString("kind"));
+            boolean active = name.equals(currentOutput);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            Button sel = drawerAction((active ? "● " : "") + name + "   " + w + "x" + h
+                    + (virt ? "  (virtual)" : ""), v -> selectOutput(name));
+            sel.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(sel);
+            if (virt && !active) {
+                row.addView(drawerAction("✕", v -> removeOutput(name)));
+            }
+            drawerScreens.addView(row);
+        }
+    }
+
+    void requestOutputs() {
+        send(T_LIST_OUTPUTS, "{}".getBytes());
+    }
+
+    void selectOutput(String name) {
+        try {
+            send(T_SELECT_OUTPUT,
+                    new JSONObject().put("name", name).toString().getBytes("UTF-8"));
+            Log.i(TAG, "select output " + name);
+        } catch (Exception ignored) {
+        }
+        closeDrawer();
+    }
+
+    void spawnOutput(int w, int h) {
+        try {
+            send(T_SPAWN_OUTPUT,
+                    new JSONObject().put("width", w).put("height", h)
+                            .toString().getBytes("UTF-8"));
+            Log.i(TAG, "spawn output " + w + "x" + h);
+        } catch (Exception ignored) {
+        }
+        closeDrawer();
+    }
+
+    void removeOutput(String name) {
+        try {
+            send(T_REMOVE_OUTPUT,
+                    new JSONObject().put("name", name).toString().getBytes("UTF-8"));
+            Log.i(TAG, "remove output " + name);
+        } catch (Exception ignored) {
+        }
     }
 
     // ---- keyboard -----------------------------------------------------------
@@ -900,9 +1047,10 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             runOnUiThread(() -> {
                 status.setText(fcfg.toString());
                 surface.setVisibility(View.VISIBLE);
-                back.setVisibility(View.VISIBLE);
+                menuButton.setVisibility(View.VISIBLE);
                 keyBar.setVisibility(View.VISIBLE);
             });
+            requestOutputs();
 
             // MediaCodec must be configured with a live Surface or it renders
             // nowhere (black panel, no error).
@@ -937,6 +1085,20 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                         Log.i(TAG, st);
                         runOnUiThread(() -> status.setText(st));
                     }
+                } else if (type == T_CONFIG) {
+                    // The server switched output (or we asked it to): rebuild
+                    // the decoder for the new size instead of dying.
+                    JSONObject newCfg = new JSONObject(new String(p, "UTF-8"));
+                    String newCodec = newCfg.optString("codec",
+                            activeCodec == null ? "h264" : activeCodec);
+                    viewW = newCfg.optInt("width", viewW);
+                    viewH = newCfg.optInt("height", viewH);
+                    Log.i(TAG, "reconfigure " + newCfg);
+                    restartDecoder(newCodec);
+                } else if (type == T_OUTPUTS) {
+                    final JSONObject outs = new JSONObject(new String(p, "UTF-8"));
+                    Log.i(TAG, "outputs " + outs);
+                    runOnUiThread(() -> updateOutputs(outs));
                 } else if (type == T_ERROR) {
                     throw new RuntimeException("server: " + new String(p, "UTF-8"));
                 }
