@@ -15,6 +15,11 @@ easily. No code shared.
   `width`, `height` (current virtual display size).
 - Host publishes with `avahi-publish-service`; Quest browses with Android
   `NsdManager.resolveService`.
+- One hostname routinely resolves to MANY addresses (global IPv6, ULA,
+  link-local, VPN/tailscale, IPv4). Clients MUST enumerate all of them
+  (`getHostAddresses()` on API 34+) and try each with a short timeout,
+  **IPv4 first** — 2026-12-09: IPv6-first gave "connection refused" because
+  the server was IPv4-only. Servers SHOULD listen dual-stack.
 
 ## Framing
 

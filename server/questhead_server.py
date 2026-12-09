@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -293,8 +294,10 @@ async def main_async(args):
         log("FATAL: ffmpeg missing or no usable encoder (need h264_vaapi/hevc_vaapi/libx264)")
         return 2
     server = await asyncio.start_server(lambda r, w: handle_client(r, w, args),
-                                        "0.0.0.0", args.port)
-    log(f"listening on 0.0.0.0:{args.port}")
+                                        None, args.port,  # dual-stack: :: + 0.0.0.0
+                                        family=socket.AF_UNSPEC)
+    addrs = ", ".join(s.getsockname()[0] for s in (server.sockets or []))
+    log(f"listening on {addrs} (port {args.port})")
     async with server:
         await server.serve_forever()
 

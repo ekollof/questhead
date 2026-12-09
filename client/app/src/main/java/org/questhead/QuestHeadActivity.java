@@ -80,8 +80,21 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                     runOnUiThread(() -> status.setText("resolve failed: " + e));
                 }
                 @Override public void onServiceResolved(NsdServiceInfo s) {
-                    connect(s.getHost().getHostAddress(), s.getPort(),
-                            list, back);
+                    // One hostname → many addresses (IPv6 globals, ULA,
+                    // link-local, VPNs). Try them all, IPv4 first: the server
+                    // listens dual-stack but not every address is routable
+                    // from the headset (2026-12-09 lesson: IPv6-first =
+                    // "connection refused").
+                    java.util.List<java.net.InetAddress> addrs = new java.util.ArrayList<>();
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= 34) {
+                            addrs.addAll(s.getHostAddresses());
+                        }
+                    } catch (Exception ignored) {}
+                    if (s.getHost() != null && !addrs.contains(s.getHost())) addrs.add(s.getHost());
+                    addrs.sort((a, b) -> Boolean.compare(a instanceof java.net.Inet6Address,
+                            b instanceof java.net.Inet6Address));
+                    connectAddrs(addrs, s.getPort(), list, back);
                 }
             });
         });
@@ -120,14 +133,37 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, discovery);
     }
 
-    void connect(String host, int port, ListView list, Button back) {
+    void connectAddrs(java.util.List<java.net.InetAddress> addrs, int port, ListView list, Button back) {
         runOnUiThread(() -> {
-            status.setText("connecting " + host + ":" + port + "…");
+            status.setText("connecting " + addrs + " :" + port + "…");
             list.setVisibility(View.GONE);
         });
         netThread = new Thread(() -> {
+            Socket connected = null;
+            Exception lastErr = null;
+            for (java.net.InetAddress a : addrs) {
+                try {
+                    Socket s = new Socket();
+                    s.connect(new java.net.InetSocketAddress(a, port), 3000);
+                    connected = s;
+                    final String ok = "connected via " + a.getHostAddress();
+                    runOnUiThread(() -> status.setText(ok + " — handshaking…"));
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                }
+            }
+            if (connected == null) {
+                final String m = "connection refused on all " + addrs.size()
+                        + " address(es): " + lastErr;
+                runOnUiThread(() -> {
+                    status.setText(m);
+                    list.setVisibility(View.VISIBLE);
+                });
+                return;
+            }
             try {
-                sock = new Socket(host, port);
+                sock = connected;
                 DataInputStream in = new DataInputStream(sock.getInputStream());
                 out = new DataOutputStream(sock.getOutputStream());
                 JSONObject hello = new JSONObject();
