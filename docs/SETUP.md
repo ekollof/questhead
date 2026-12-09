@@ -3,8 +3,14 @@
 ## Host (Omarchy)
 
 ```sh
-./install.sh --yes      # packages, avahi, ydotoold, firewall, systemd unit
+./install.sh --yes      # packages, Rust server build, avahi, ydotoold, firewall, unit
 ./questhead doctor
+```
+
+Releases/rebuilds of the server are one command:
+
+```sh
+(cd server && cargo build --release && cargo test --release)
 ```
 
 `doctor` should show: Hyprland version, `h264_vaapi`/`hevc_vaapi`/`libx264`

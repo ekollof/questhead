@@ -26,7 +26,7 @@ for a in "$@"; do
 done
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PACKAGES=(wf-recorder ffmpeg avahi android-tools ydotool python)
+PACKAGES=(wf-recorder ffmpeg avahi android-tools ydotool python rust)
 
 # --- distro guard (Omarchy is Arch-based) ---
 if [[ -f /etc/os-release ]]; then
@@ -48,6 +48,16 @@ if (( YES )); then
   sudo pacman -S --needed --noconfirm "${PACKAGES[@]}"
 else
   sudo pacman -S --needed "${PACKAGES[@]}"
+fi
+
+# --- build the server (Rust) ---
+if command -v cargo >/dev/null; then
+  echo "==> building server (release)"
+  ( cd "$REPO/server" && cargo build --release )
+  echo "built $REPO/server/target/release/questhead-server"
+else
+  echo "warning: cargo not found — cannot build the server." >&2
+  echo "  install 'rust', then: (cd '$REPO/server' && cargo build --release)" >&2
 fi
 
 # --- state dirs + host id (CLI also creates these on demand) ---

@@ -1,0 +1,19 @@
+[package]
+name = "questhead-server"
+version = "0.2.0"
+edition = "2021"
+description = "Omarchy virtual-display streamer for Quest 3"
+
+[dependencies]
+tokio = { version = "1", features = [
+    "rt-multi-thread", "net", "process", "io-util", "time", "fs", "macros", "signal", "sync",
+] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -8,7 +8,8 @@ Display dependency.
  Omarchy (Hyprland)                              Quest 3 (sideloaded APK)
 ┌────────────────────────────────────┐          ┌───────────────────────┐
 │ hyprctl output create headless     │          │ QuestHead panel app   │
-│  → HEADLESS-1 (2560x1440)          │  H.264   │  MediaCodec (HW)      │
+│  → HEADLESS-1 (2560x1440)          ```
+              │  H.264   │  MediaCodec (HW)      │
 │ wf-recorder (wlr-screencopy) ──────┼─────────▶│  → SurfaceView panel  │
 │  VA-API (RX 6800) / x264 fallback  │   TCP    │                       │
 │                             ◀──────┼──────────│ touch / keys / scroll │
@@ -16,6 +17,10 @@ Display dependency.
 │ Avahi: _questhead._tcp             │◀────────▶│ NsdManager discovery  │
 └────────────────────────────────────┘          └───────────────────────┘
 ```
+
+Server is a single static Rust binary (`server/`, ~780 KB, tokio). It parses
+the Annex-B stream into whole access units, so the keyframe flag is exact and
+the decoder is never handed a mid-GOP slice.
 
 ## Why this instead of the built-in Virtual Display?
 
@@ -74,10 +79,10 @@ questhead logs                 tail server log
 ## Layout
 
 ```
-install.sh                 prepare Omarchy (packages, services, firewall, unit)
+install.sh                 prepare Omarchy (packages, build, firewall, unit)
 questhead                  CLI
 PROTOCOL.md                wire protocol (v1)
-server/questhead_server.py host server (virtual display + capture + stream)
+server/                    Rust server (Cargo.toml, src/main.rs, 9 unit tests)
 client/                    QuestHead APK (NsdManager + MediaCodec, no deps)
 docs/SETUP.md              host + Quest setup, sideloading, troubleshooting
 docs/RESEARCH.md           why not the built-in Virtual Display
@@ -88,12 +93,16 @@ systemd/questhead@.service login unit template (install.sh renders it
 ## Status / gaps (honest)
 
 - Working: virtual display mgmt, mDNS advertise/discover, test-pattern
-  stream, H.264/HEVC via VA-API (`h264_vaapi`/`hevc_vaapi`) + `libx264`
-  fallback, multi-panel (one TCP connection per panel = one monitor).
-- Beta: `wf-recorder` capture on HEADLESS (portal dialog once); input inject
-  via `ydotool` where present, else logged.
+  stream, exact Annex-B access-unit framing, H.264/HEVC via VA-API
+  (`h264_vaapi`/`hevc_vaapi`) + `libx264` fallback, multi-panel (one TCP
+  connection per panel = one monitor), keyframe-relative backpressure.
+- Measured on this host: 29.2 fps end-to-end at 1080p30, first frame 0.19 s
+  after connect.
+- Beta: input injection via `ydotool` (absolute pointer mapped through the
+  output's geometry); needs `ydotoold` running.
 - TODO: cursor side-channel on Hyprland (painted into video for now),
-  audio, per-panel resolution renegotiation, Flatpak, GNOME/KDE backends.
+  audio, 1440p headless mode (Hyprland 0.57 ignores `keyword monitor` under
+  the Lua provider), Flatpak, GNOME/KDE backends.
 
 ## Safety
 

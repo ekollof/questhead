@@ -39,6 +39,8 @@ except Exception as e: print('ffmpeg query failed:', e)"
   echo "ydotool(input): $(have ydotool && echo ok || echo missing — input will be logged only)"
   echo "avahi: $(have avahi-publish-service && echo ok || echo MISSING)"
   echo "adb(quest sideload): $(have adb && adb version 2>/dev/null | head -1 || echo MISSING — sudo pacman -S android-tools)"
+  local srvbin="$QH_DIR/server/target/release/questhead-server"
+  echo "server bin: $([[ -x "$srvbin" ]] && echo "ok ($(du -h "$srvbin" | cut -f1))" || echo 'MISSING — cd server && cargo build --release')"
   echo "portal-hyprland: $(systemctl --user is-active xdg-desktop-portal-hyprland 2>/dev/null || echo inactive)"
   [[ -c /dev/uinput ]] && echo "uinput: present" || echo "uinput: no /dev/uinput (ydotool path needs it)"
 }
@@ -115,6 +117,8 @@ cmd_serve() {
   local extra=()
   while [[ $# -gt 0 ]]; do extra+=("$1"); shift; done
   have avahi-publish-service || die "need avahi (avahi-publish-service)"
+  local bin="$QH_DIR/server/target/release/questhead-server"
+  [[ -x "$bin" ]] || die "server binary missing — build it: (cd '$QH_DIR/server' && cargo build --release)"
   # default --output to the recorded HEADLESS from `virtual-on`
   local has_output=0 a
   for a in "${extra[@]}"; do [[ "$a" == "--output" ]] && has_output=1; done
@@ -129,7 +133,7 @@ cmd_serve() {
     "name=$name" "id=$hid" proto=1 "codecs=h264,hevc" &
   echo "advertising $SERVICE on $ip:$PORT — QuestHead should list '$name'"
   echo "logging to $log"
-  python3 "$QH_DIR/server/questhead_server.py" --port "$PORT" "${extra[@]}" 2>&1 | tee "$log"
+  "$bin" --port "$PORT" "${extra[@]}" 2>&1 | tee "$log"
 }
 
 cmd_discover() {

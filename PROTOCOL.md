@@ -37,9 +37,20 @@ Every message: `<u8 type><u32 LE length><payload>`.
 - Video MUST be H.264 or HEVC Annex-B (start codes `00 00 00 01`), SPS/PPS
   in-band before every keyframe. Quest `MediaCodec` (`video/avc`,
   `video/hevc`) decodes this directly.
-- Server drops P-frames when >~100ms of socket backlog (`SIOCOUTQ` check);
-  next sent frame is forced keyframe (resync). Same backpressure idea as
-  vd-streamer 1.1 pacing.
+- One `0x02` message MUST carry exactly one access unit (all slices of one
+  frame), with `flags&1` set only for real IDR/CRA frames. Implementer notes
+  from the reference server:
+  - `tune=zerolatency` makes x264 use **sliced threads**, so a frame is many
+    slice NALs. Group them by `first_mb_in_slice == 0` (H.264) or
+    `first_slice_segment_in_pic_flag == 1` (HEVC); one AU per NAL inflates the
+    frame count and turns most frames into false restart points.
+  - A NAL is only complete once the next start code arrives, so the last AU
+    of a read pass must persist across reads — keep it in splitter state, not
+    a local, or frames are silently dropped at chunk boundaries.
+  - Never begin forwarding mid-GOP; hold until the first keyframe.
+- Server drops forward to the next keyframe when >~100ms of socket backlog
+  accumulates (`SIOCOUTQ`). Dropping individual P-frames instead leaves the
+  decoder referencing frames that were never sent (green blocks).
 - `pts_us`: capture timestamp, microseconds, monotonic.
 
 ## Input (0x11 JSON, one object per message)

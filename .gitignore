@@ -9,3 +9,4 @@ client/build/
 *.apk
 !client/app/build/outputs/apk/debug/.gitkeep
 .DS_Store
+target/

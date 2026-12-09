@@ -1,0 +1,1260 @@
+//! questhead server — Omarchy/Hyprland virtual display → QuestHead APK.
+//!
+//! One TCP connection = one virtual screen. Wire protocol: PROTOCOL.md.
+//!
+//! Two capture sources:
+//!   * test  — `ffmpeg -f lavfi testsrc` on a pipe (no compositor needed)
+//!   * real  — `wf-recorder -o <output>` writing to a temp file the server tails
+//!
+//! Why a temp file for wf-recorder: 0.6.0 emits ZERO bytes to any stdout pipe
+//! (verified 2026-12-09), but appends fine to a seekable file.
+
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+// ---- protocol ---------------------------------------------------------------
+
+const T_HELLO: u8 = 0x10;
+const T_CONFIG: u8 = 0x01;
+const T_VIDEO: u8 = 0x02;
+const T_INPUT: u8 = 0x11;
+const T_REFUSE: u8 = 0x18;
+const T_ERROR: u8 = 0x04;
+
+const MAX_MSG: u32 = 16 * 1024 * 1024;
+const READ_CHUNK: usize = 64 * 1024;
+/// Start dropping (to the next keyframe) above this much queued socket data.
+const BACKLOG_MS_LIMIT: i64 = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    fn as_str(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        }
+    }
+    fn parse(s: &str) -> Option<Codec> {
+        match s {
+            "h264" => Some(Codec::H264),
+            "hevc" => Some(Codec::Hevc),
+            _ => None,
+        }
+    }
+}
+
+fn log(msg: impl AsRef<str>) {
+    println!("[questhead] {}", msg.as_ref());
+    let _ = std::io::stdout().flush();
+}
+
+// ---- args -------------------------------------------------------------------
+
+struct Args {
+    port: u16,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_mbps: u32,
+    codec: String,
+    encoder: String,
+    output: String,
+    test: bool,
+}
+
+impl Args {
+    fn parse() -> Result<Args, String> {
+        let mut a = Args {
+            port: 7710,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_mbps: 20,
+            codec: "auto".into(),
+            encoder: "auto".into(),
+            output: "HEADLESS-1".into(),
+            test: false,
+        };
+        let mut it = std::env::args().skip(1);
+        while let Some(k) = it.next() {
+            let mut val = |name: &str| -> Result<String, String> {
+                it.next().ok_or_else(|| format!("{name} needs a value"))
+            };
+            match k.as_str() {
+                "--port" => a.port = val("--port")?.parse().map_err(|_| "bad --port")?,
+                "--width" => a.width = val("--width")?.parse().map_err(|_| "bad --width")?,
+                "--height" => a.height = val("--height")?.parse().map_err(|_| "bad --height")?,
+                "--fps" => a.fps = val("--fps")?.parse().map_err(|_| "bad --fps")?,
+                "--bitrate-mbps" => {
+                    a.bitrate_mbps = val("--bitrate-mbps")?.parse().map_err(|_| "bad --bitrate-mbps")?
+                }
+                "--codec" => a.codec = val("--codec")?,
+                "--encoder" => a.encoder = val("--encoder")?,
+                "--output" => a.output = val("--output")?,
+                "--test" => a.test = true,
+                "--help" | "-h" => {
+                    println!(
+                        "questhead-server [--port 7710] [--width W] [--height H] [--fps N]\n\
+                         \x20 [--bitrate-mbps N] [--codec auto|h264|hevc]\n\
+                         \x20 [--encoder auto|vaapi|x264] [--output HEADLESS-N] [--test]"
+                    );
+                    std::process::exit(0);
+                }
+                "--version" | "-V" => {
+                    println!("questhead-server {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
+                other => return Err(format!("unknown flag: {other}")),
+            }
+        }
+        if !["auto", "h264", "hevc"].contains(&a.codec.as_str()) {
+            return Err(format!("bad --codec {}", a.codec));
+        }
+        if !["auto", "vaapi", "x264"].contains(&a.encoder.as_str()) {
+            return Err(format!("bad --encoder {}", a.encoder));
+        }
+        Ok(a)
+    }
+}
+
+// ---- host helpers -----------------------------------------------------------
+
+fn state_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".local/share/questhead")
+}
+
+fn host_id() -> String {
+    let dir = state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("host-id");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| format!("questhead-{}", std::process::id()));
+    let _ = std::fs::write(&path, &id);
+    id
+}
+
+fn have(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|p| {
+                let f = p.join(cmd);
+                f.is_file()
+                    && std::fs::metadata(&f)
+                        .map(|m| {
+                            use std::os::unix::fs::PermissionsExt;
+                            m.permissions().mode() & 0o111 != 0
+                        })
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Encode-capable codecs on this host, preference order.
+fn host_codecs() -> Vec<Codec> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut v = Vec::new();
+    if s.contains("hevc_vaapi") {
+        v.push(Codec::Hevc);
+    }
+    if s.contains("h264_vaapi") || s.contains("libx264") {
+        v.push(Codec::H264);
+    }
+    v
+}
+
+fn has_libx265() -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("libx265"))
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    x: i64,
+    y: i64,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+/// Physical size + position + scale of a Hyprland output, from `hyprctl -j`.
+/// `width`/`height` are the encoded (physical) pixels; position/scale are used
+/// to map normalized touch coords onto the desktop for input injection.
+fn query_output(name: &str) -> Option<Geometry> {
+    let out = std::process::Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    for m in v.as_array()? {
+        if m.get("name").and_then(|n| n.as_str()) == Some(name) {
+            return Some(Geometry {
+                x: m.get("x").and_then(|x| x.as_i64()).unwrap_or(0),
+                y: m.get("y").and_then(|y| y.as_i64()).unwrap_or(0),
+                width: m.get("width").and_then(|x| x.as_u64()).unwrap_or(1920) as u32,
+                height: m.get("height").and_then(|x| x.as_u64()).unwrap_or(1080) as u32,
+                scale: m.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.0),
+            });
+        }
+    }
+    None
+}
+
+// ---- capture ----------------------------------------------------------------
+
+enum Reader {
+    Pipe(ChildStdout),
+}
+
+struct Capture {
+    child: Child,
+    reader: Reader,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+fn build_capture(
+    args: &Args,
+    codec: Codec,
+    width: u32,
+    height: u32,
+) -> Vec<String> {
+    let br = format!("{}M", args.bitrate_mbps);
+    let fps = args.fps.to_string();
+
+    if args.test {
+        let src = format!("testsrc=size={width}x{height}:rate={fps}");
+        let mut cmd: Vec<String> = vec![
+            "ffmpeg".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            // -re paces the synthetic source at real time; without it lavfi
+            // floods the link at hundreds of fps.
+            "-re".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            src,
+        ];
+        if codec == Codec::Hevc {
+            cmd.extend(
+                [
+                    "-c:v", "libx265", "-b:v", &br, "-maxrate", &br, "-bufsize", &br,
+                    "-x265-params", "keyint=60:min-keyint=60:repeat-headers=1",
+                    "-f", "hevc", "-",
+                ]
+                .map(String::from),
+            );
+        } else {
+            cmd.extend(
+                [
+                    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                    "-b:v", &br, "-maxrate", &br, "-bufsize", &br, "-g", "60", "-bf", "0",
+                    "-pix_fmt", "yuv420p", "-f", "h264", "-",
+                ]
+                .map(String::from),
+            );
+        }
+        return cmd;
+    }
+
+    // Real capture.
+    //
+    // `-f /dev/stdout` (NOT `-f -`, which wf-recorder treats as a literal
+    // file named "-"): the encoder writes raw Annex-B straight to our pipe.
+    // An earlier version tailed a temp file, which cost ~1.5 s of extra
+    // latency because wf-recorder flushes files in 512 KiB bursts.
+    let mut cmd: Vec<String> = vec![
+        "wf-recorder".into(),
+        "-o".into(),
+        args.output.clone(),
+        "-r".into(),
+        fps,
+        "-D".into(), // constant framerate: damage tracking starves static screens
+        "-f".into(),
+        "/dev/stdout".into(),
+    ];
+    if codec == Codec::Hevc && args.encoder != "x264" {
+        cmd.extend(
+            [
+                "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
+                "-p", "g=60", "--muxer", "hevc",
+            ]
+            .map(String::from),
+        );
+    } else if args.encoder != "x264" {
+        cmd.extend(
+            [
+                "-c", "h264_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
+                "-p", "g=60", "--muxer", "h264",
+            ]
+            .map(String::from),
+        );
+    } else {
+        cmd.extend(
+            [
+                "-c", "libx264", "-p", "preset=veryfast", "-p", "tune=zerolatency",
+                "-p", "g=60", "-p", "bf=0", "-p", &format!("b={br}"),
+                "--muxer", "h264",
+            ]
+            .map(String::from),
+        );
+    }
+    cmd
+}
+
+async fn spawn_capture(cmdline: &[String]) -> std::io::Result<Capture> {
+    let mut c = Command::new(&cmdline[0]);
+    c.args(&cmdline[1..]);
+    c.stdout(Stdio::piped());
+    c.stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+
+    // Drain stderr so the encoder never blocks on a full pipe, and keep the
+    // tail for the post-mortem log.
+    let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    if let Some(mut err) = child.stderr.take() {
+        let t = tail.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut line = String::new();
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        while let Some(i) = line.find('\n') {
+                            let l = line[..i].trim().to_string();
+                            line.drain(..=i);
+                            if !l.is_empty() {
+                                let mut tl = t.lock().await;
+                                if tl.len() == 10 {
+                                    tl.pop_front();
+                                }
+                                tl.push_back(l);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let reader = Reader::Pipe(child.stdout.take().expect("piped stdout"));
+
+    Ok(Capture { child, reader, stderr_tail: tail })
+}
+
+impl Capture {
+    /// Fill `buf` with the next bytes. `false` = stream ended.
+    async fn read_chunk(&mut self, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+        buf.clear();
+        buf.resize(READ_CHUNK, 0);
+        match &mut self.reader {
+            Reader::Pipe(p) => {
+                let n = p.read(buf).await?;
+                buf.truncate(n);
+                Ok(n > 0)
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+// ---- Annex-B access-unit splitter -------------------------------------------
+
+/// Splits a raw Annex-B byte stream into whole access units.
+///
+/// The Python predecessor forwarded arbitrary 64 KiB reads and guessed the
+/// keyframe flag by looking for an SPS byte pattern inside the chunk — so the
+/// flag was often wrong and the decoder was handed mid-GOP slices, which is
+/// exactly what green blocks are made of. This parser emits one access unit
+/// per VCL NAL, with an exact keyframe flag, and re-inserts cached SPS/PPS
+/// before keyframes that lack them.
+struct AnnexB {
+    buf: Vec<u8>,
+    codec: Codec,
+    /// Latest VPS/SPS/PPS NALs, with start codes, in arrival order.
+    params: Vec<Vec<u8>>,
+    /// Access unit under construction. MUST outlive a single `push()`: a read
+    /// pass usually ends mid-frame, and keeping this local silently discarded
+    /// the last frame of every chunk.
+    au: Vec<u8>,
+    au_key: bool,
+    au_has_params: bool,
+    au_has_vcl: bool,
+}
+
+struct AccessUnit {
+    data: Vec<u8>,
+    key: bool,
+}
+/// Find an Annex-B start code at or after `from`. Returns (index, len).
+///
+/// Must NOT scan before `from`: the buffer keeps already-emitted NALs until the
+/// end of a pass, and clamping backwards there re-emits them (the bug that
+/// produced ~8x phantom access units when tailing a growing file).
+fn find_start_code(b: &[u8], from: usize) -> Option<(usize, usize)> {
+    if from + 3 > b.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + 3 <= b.len() {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+            return Some((i, 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// NAL header facts: (nal_type, is_vcl, is_key, is_param).
+fn classify(codec: Codec, header: u8) -> (u8, bool, bool, bool) {
+    match codec {
+        Codec::H264 => {
+            let t = header & 0x1F;
+            (t, (1..=5).contains(&t), t == 5, t == 7 || t == 8)
+        }
+        Codec::Hevc => {
+            let t = (header >> 1) & 0x3F;
+            (t, t <= 31, (16..=21).contains(&t), (32..=34).contains(&t))
+        }
+    }
+}
+
+impl AnnexB {
+    fn new(codec: Codec) -> Self {
+        AnnexB {
+            buf: Vec::with_capacity(READ_CHUNK * 2),
+            codec,
+            params: Vec::new(),
+            au: Vec::new(),
+            au_key: false,
+            au_has_params: false,
+            au_has_vcl: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> Vec<AccessUnit> {
+        self.buf.extend_from_slice(data);
+        self.drain_units(false)
+    }
+
+    /// Emit the trailing access unit. A NAL is normally only known to be
+    /// complete once the next start code arrives, so the last frame of a
+    /// stream would otherwise sit in the buffer forever.
+    fn flush(&mut self) -> Vec<AccessUnit> {
+        self.drain_units(true)
+    }
+
+    fn drain_units(&mut self, flush: bool) -> Vec<AccessUnit> {
+        let codec = self.codec;
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+
+        loop {
+            let Some((s, _)) = find_start_code(&self.buf, pos) else { break };
+            let e = match find_start_code(&self.buf, s + 3) {
+                Some((e, _)) => e,
+                None if flush => self.buf.len(),
+                None => break,
+            };
+            if e <= s || e - s < 4 {
+                pos = e;
+                continue;
+            }
+            let (kind, is_vcl, is_key, is_param) =
+                classify(codec, self.buf[s + 3]);
+
+            // Does this NAL begin a new picture? Slices of one frame (sliced
+            // threads, which `tune=zerolatency` turns on) belong to the same
+            // picture and must stay in one access unit.
+            let starts_new = if is_vcl {
+                starts_new_picture(codec, &self.buf[s..e])
+            } else {
+                true
+            };
+            if self.au_has_vcl && starts_new {
+                let done = std::mem::take(&mut self.au);
+                out.push(finish_au(&self.params, done, self.au_key, self.au_has_params));
+                self.au_key = false;
+                self.au_has_params = false;
+                self.au_has_vcl = false;
+            }
+
+            if is_param {
+                // Keep one of each type, newest wins (VPS/SPS/PPS are tiny).
+                let mut replaced = false;
+                for slot in self.params.iter() {
+                    if slot.len() > 3 && classify(codec, slot[3]).0 == kind {
+                        replaced = true;
+                        break;
+                    }
+                }
+                let nal = self.buf[s..e].to_vec();
+                if replaced {
+                    for slot in self.params.iter_mut() {
+                        if slot.len() > 3 && classify(codec, slot[3]).0 == kind {
+                            *slot = nal.clone();
+                            break;
+                        }
+                    }
+                } else {
+                    self.params.push(nal);
+                }
+                self.au_has_params = true;
+            }
+
+            self.au.extend_from_slice(&self.buf[s..e]);
+            if is_key {
+                self.au_key = true;
+            }
+            if is_vcl {
+                self.au_has_vcl = true;
+            }
+            pos = e;
+        }
+
+        if flush && self.au_has_vcl {
+            let done = std::mem::take(&mut self.au);
+            out.push(finish_au(&self.params, done, self.au_key, self.au_has_params));
+            self.au_key = false;
+            self.au_has_params = false;
+            self.au_has_vcl = false;
+        }
+        if pos > 0 {
+            self.buf.drain(..pos);
+        }
+        out
+    }
+}
+
+/// Build the final access unit, re-inserting cached parameter sets before a
+/// keyframe that does not carry its own (decoders need them to start clean).
+fn finish_au(params: &[Vec<u8>], au: Vec<u8>, key: bool, has_params: bool) -> AccessUnit {
+    if key && !has_params && !params.is_empty() {
+        let extra: usize = params.iter().map(Vec::len).sum();
+        let mut full = Vec::with_capacity(au.len() + extra);
+        for p in params {
+            full.extend_from_slice(p);
+        }
+        full.extend_from_slice(&au);
+        AccessUnit { data: full, key: true }
+    } else {
+        AccessUnit { data: au, key }
+    }
+}
+
+/// Minimal Exp-Golomb bit reader over an RBSP prefix.
+struct BitReader<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(d: &'a [u8]) -> Self {
+        BitReader { d, pos: 0 }
+    }
+    fn bit(&mut self) -> Option<u32> {
+        let byte = self.d.get(self.pos / 8)?;
+        let b = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        Some(u32::from(b))
+    }
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let mut v = 1u32;
+        for _ in 0..zeros {
+            v = (v << 1) | self.bit()?;
+        }
+        Some(v.wrapping_sub(1))
+    }
+}
+
+/// Strip emulation-prevention bytes from a short RBSP prefix.
+fn rbsp_prefix(nal: &[u8], from: usize) -> Vec<u8> {
+    let end = (from + 16).min(nal.len());
+    let mut out = Vec::with_capacity(end.saturating_sub(from));
+    let mut zeros = 0u8;
+    for &b in &nal[from.min(end)..end] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+/// True when this slice is the first of its picture.
+///
+/// H.264: `first_mb_in_slice == 0`. HEVC: `first_slice_segment_in_pic_flag == 1`.
+/// Unknown/unparseable slices are treated as picture starts, which splits more
+/// than strictly necessary but can never merge two different frames.
+fn starts_new_picture(codec: Codec, nal: &[u8]) -> bool {
+    match codec {
+        Codec::H264 => {
+            let prefix = rbsp_prefix(nal, 4);
+            let mut br = BitReader::new(&prefix);
+            br.ue().map(|v| v == 0).unwrap_or(true)
+        }
+        Codec::Hevc => {
+            let prefix = rbsp_prefix(nal, 5);
+            let mut br = BitReader::new(&prefix);
+            br.bit().map(|v| v == 1).unwrap_or(true)
+        }
+    }
+}
+
+// ---- socket io --------------------------------------------------------------
+
+async fn read_msg(
+    rd: &mut OwnedReadHalf,
+    timeout: Duration,
+) -> Option<(u8, Vec<u8>)> {
+    let fut = async {
+        let mut hdr = [0u8; 5];
+        rd.read_exact(&mut hdr).await.ok()?;
+        let t = hdr[0];
+        let n = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        if n > MAX_MSG {
+            return None;
+        }
+        let mut payload = vec![0u8; n as usize];
+        if n > 0 {
+            rd.read_exact(&mut payload).await.ok()?;
+        }
+        Some((t, payload))
+    };
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
+}
+
+async fn send_msg(wr: &mut OwnedWriteHalf, t: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(t);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    wr.write_all(&frame).await?;
+    wr.flush().await
+}
+
+/// Bytes queued in the socket's send buffer, expressed in ms of stream time.
+fn socket_backlog_ms(fd: i32, bitrate_mbps: u32) -> i64 {
+    let mut queued: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ writes an int into a valid pointer.
+    let r = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut queued) };
+    if r != 0 {
+        return 0;
+    }
+    let bytes_per_ms = (bitrate_mbps as i64 * 125_000 / 1000).max(1);
+    queued as i64 / bytes_per_ms
+}
+
+// ---- input ------------------------------------------------------------------
+
+/// Map a normalized point on the streamed output to global desktop pixels.
+fn map_point(g: Option<Geometry>, nx: f64, ny: f64) -> (i64, i64) {
+    match g {
+        Some(g) => {
+            let w = (g.width as f64 / g.scale.max(0.01)) as i64;
+            let h = (g.height as f64 / g.scale.max(0.01)) as i64;
+            (
+                g.x + (nx.clamp(0.0, 1.0) * w as f64) as i64,
+                g.y + (ny.clamp(0.0, 1.0) * h as f64) as i64,
+            )
+        }
+        None => ((nx.clamp(0.0, 1.0) * 1920.0) as i64, (ny.clamp(0.0, 1.0) * 1080.0) as i64),
+    }
+}
+
+async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
+    if !have_ydotool {
+        log(format!(
+            "input {} (ydotool missing — not injected)",
+            ev.get("t").and_then(|v| v.as_str()).unwrap_or("?")
+        ));
+        return;
+    }
+    let kind = ev.get("t").and_then(|v| v.as_str()).unwrap_or("");
+    let run = |args: Vec<String>| {
+        tokio::spawn(async move {
+            let _ = Command::new("ydotool")
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        });
+    };
+    match kind {
+        "move" => {
+            let (x, y) = map_point(
+                geom,
+                ev.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                ev.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            );
+            run(vec![
+                "mousemove".into(),
+                "--absolute".into(),
+                "-x".into(),
+                x.to_string(),
+                "-y".into(),
+                y.to_string(),
+            ]);
+        }
+        "button" => {
+            // Real press/release (not `click`) so drags work.
+            let code = match ev.get("b").and_then(|v| v.as_u64()).unwrap_or(1) {
+                3 => 0x111,
+                2 => 0x112,
+                _ => 0x110,
+            };
+            let down = ev.get("down").and_then(|v| v.as_bool()).unwrap_or(true);
+            run(vec!["key".into(), format!("{code}:{}", if down { 1 } else { 0 })]);
+        }
+        "scroll" => {
+            let dy = ev.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let steps = ((dy.abs() / 40.0).ceil() as u32).clamp(1, 10);
+            let code = if dy > 0.0 { "4" } else { "5" };
+            for _ in 0..steps {
+                run(vec!["click".into(), code.into()]);
+            }
+        }
+        "key" => {
+            let code = ev.get("code").and_then(|v| v.as_u64()).unwrap_or(0);
+            let down = ev.get("down").and_then(|v| v.as_bool()).unwrap_or(true);
+            run(vec![
+                "key".into(),
+                format!("{code}:{}", if down { 1 } else { 0 }),
+            ]);
+        }
+        "text" => run(vec![
+            "type".into(),
+            "--".into(),
+            ev.get("s").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        ]),
+        _ => {}
+    }
+}
+
+async fn input_loop(
+    mut rd: OwnedReadHalf,
+    geom: Option<Geometry>,
+    closed: Arc<AtomicBool>,
+) {
+    let have_ydotool = have("ydotool");
+    loop {
+        let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(3600)).await else {
+            closed.store(true, Ordering::SeqCst);
+            return;
+        };
+        if t == T_REFUSE {
+            log(format!("client refuses codec: {}", String::from_utf8_lossy(&payload)));
+            closed.store(true, Ordering::SeqCst);
+            return;
+        }
+        if t != T_INPUT {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(&payload) {
+            Ok(v) => inject(&v, geom, have_ydotool).await,
+            Err(e) => log(format!("bad input json: {e}")),
+        }
+    }
+}
+
+// ---- session ----------------------------------------------------------------
+
+/// Per-session video sender: owns the keyframe gate, keyframe-relative
+/// backpressure and the frames/dropped counters.
+struct Streamer<'a> {
+    wr: &'a mut OwnedWriteHalf,
+    fd: i32,
+    bitrate_mbps: u32,
+    started: Instant,
+    seen_key: bool,
+    need_key: bool,
+    frames: u64,
+    dropped: u64,
+}
+
+impl<'a> Streamer<'a> {
+    /// Returns false once the client is gone.
+    async fn emit(&mut self, aus: Vec<AccessUnit>) -> bool {
+        for au in aus {
+            if !self.seen_key {
+                // Never hand a decoder a mid-GOP slice.
+                if !au.key {
+                    continue;
+                }
+                self.seen_key = true;
+                log("first keyframe, streaming");
+            }
+            // When the socket backs up, drop forward to the *next keyframe*.
+            // Keeping P-frames whose references we threw away is what makes
+            // green blocks, so never resume mid-GOP.
+            if au.key {
+                self.need_key = false;
+            } else if self.need_key
+                || socket_backlog_ms(self.fd, self.bitrate_mbps) > BACKLOG_MS_LIMIT
+            {
+                self.need_key = true;
+                self.dropped += 1;
+                continue;
+            }
+
+            let pts_us = self.started.elapsed().as_micros() as u64;
+            let mut frame = Vec::with_capacity(9 + au.data.len());
+            frame.extend_from_slice(&pts_us.to_le_bytes());
+            frame.push(u8::from(au.key));
+            frame.extend_from_slice(&au.data);
+            if send_msg(self.wr, T_VIDEO, &frame).await.is_err() {
+                log("client went away");
+                return false;
+            }
+            self.frames += 1;
+        }
+        true
+    }
+}
+
+async fn handle_client(stream: TcpStream, args: Arc<Args>) {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "?".into());
+    log(format!("client {peer}"));
+    let _ = stream.set_nodelay(true);
+    let (mut rd, mut wr) = stream.into_split();
+
+    let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(15)).await else {
+        log("hello timeout");
+        return;
+    };
+    if t != T_HELLO {
+        let _ = send_msg(&mut wr, T_ERROR, b"expected hello").await;
+        return;
+    }
+    let Ok(hello) = serde_json::from_slice::<Value>(&payload) else {
+        let _ = send_msg(&mut wr, T_ERROR, b"bad hello").await;
+        return;
+    };
+
+    // --- codec negotiation ---
+    let mut avail = host_codecs();
+    if args.test && !has_libx265() {
+        avail.retain(|c| *c != Codec::Hevc);
+    }
+    if avail.is_empty() {
+        let _ = send_msg(&mut wr, T_ERROR, b"host has no usable encoder").await;
+        return;
+    }
+    let wants: Vec<Codec> = hello
+        .get("codecs")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.as_str().and_then(Codec::parse))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![Codec::H264]);
+    let pick = if args.codec == "auto" {
+        wants.iter().copied().find(|c| avail.contains(c))
+    } else {
+        Codec::parse(&args.codec).filter(|c| avail.contains(c))
+    };
+    let Some(codec) = pick else {
+        let msg = format!(
+            "no common codec (client={:?} host={:?})",
+            wants.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            avail.iter().map(|c| c.as_str()).collect::<Vec<_>>()
+        );
+        let _ = send_msg(&mut wr, T_ERROR, msg.as_bytes()).await;
+        return;
+    };
+
+    // --- geometry ---
+    let geom = if args.test { None } else { query_output(&args.output) };
+    let (width, height) = match geom {
+        // The output's real mode wins: the client's request is only a hint.
+        Some(g) => {
+            log(format!("output {} real mode: {}x{} @{}x", args.output, g.width, g.height, g.scale));
+            (g.width, g.height)
+        }
+        None => (
+            hello.get("width").and_then(|v| v.as_u64()).unwrap_or(args.width as u64) as u32,
+            hello.get("height").and_then(|v| v.as_u64()).unwrap_or(args.height as u64) as u32,
+        ),
+    };
+
+    log(format!(
+        "negotiated {} {width}x{height} for {peer} (client={})",
+        codec.as_str(),
+        hello.get("panel").and_then(|v| v.as_str()).unwrap_or("?")
+    ));
+
+    let cfg = json!({
+        "codec": codec.as_str(),
+        "width": width,
+        "height": height,
+        "fps": args.fps,
+        "bitrate": args.bitrate_mbps,
+    });
+    if send_msg(&mut wr, T_CONFIG, cfg.to_string().as_bytes()).await.is_err() {
+        return;
+    }
+
+    let cmdline = build_capture(&args, codec, width, height);
+    log(format!("capture: {}", cmdline.join(" ")));
+    let mut cap = match spawn_capture(&cmdline).await {
+        Ok(c) => c,
+        Err(e) => {
+            log(format!("capture failed to start: {e}"));
+            let _ = send_msg(&mut wr, T_ERROR, format!("encoder failed: {e}").as_bytes()).await;
+            return;
+        }
+    };
+
+    let closed = Arc::new(AtomicBool::new(false));
+    tokio::spawn(input_loop(rd, geom, closed.clone()));
+
+    let mut splitter = AnnexB::new(codec);
+    let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let fd = wr.as_ref().as_raw_fd();
+    let mut st = Streamer {
+        wr: &mut wr,
+        fd,
+        bitrate_mbps: args.bitrate_mbps,
+        started: Instant::now(),
+        seen_key: false,
+        need_key: false,
+        frames: 0,
+        dropped: 0,
+    };
+
+    loop {
+        if closed.load(Ordering::SeqCst) {
+            log("client closed the input channel");
+            break;
+        }
+        let more = match cap.read_chunk(&mut buf).await {
+            Ok(more) => more,
+            Err(e) => {
+                log(format!("capture read error: {e}"));
+                break;
+            }
+        };
+        if !more {
+            log("capture ended");
+            break;
+        }
+        if !st.emit(splitter.push(&buf)).await {
+            break;
+        }
+    }
+    // Send the trailing frame the splitter was still holding.
+    let _ = st.emit(splitter.flush()).await;
+
+    let frames = st.frames;
+    let dropped = st.dropped;
+    let elapsed = st.started.elapsed();
+    drop(st);
+
+    let tail = cap.stderr_tail.lock().await.drain(..).collect::<Vec<_>>();
+    log(format!(
+        "session end: frames={frames} dropped={dropped} in {elapsed:?}"
+    ));
+    if !tail.is_empty() {
+        log(format!("encoder stderr: {}", tail.join(" | ")));
+    }
+    if frames == 0 && !tail.is_empty() {
+        let _ = send_msg(&mut wr, T_ERROR, format!("encoder failed: {}", tail.join(" | ")).as_bytes())
+            .await;
+    }
+    cap.shutdown().await;
+}
+
+// ---- main -------------------------------------------------------------------
+
+async fn serve_on(listener: TcpListener, args: Arc<Args>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let a = args.clone();
+                tokio::spawn(async move { handle_client(stream, a).await });
+            }
+            Err(e) => {
+                log(format!("accept error: {e}"));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = match Args::parse() {
+        Ok(a) => Arc::new(a),
+        Err(e) => {
+            eprintln!("questhead-server: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let codecs = host_codecs();
+    if codecs.is_empty() {
+        log("FATAL: no usable encoder (need h264_vaapi/hevc_vaapi/libx264)");
+        std::process::exit(1);
+    }
+    for dep in ["wf-recorder", "ffmpeg", "hyprctl"] {
+        if !have(dep) && !(args.test && dep != "ffmpeg") {
+            log(format!("warning: {dep} not found on PATH"));
+        }
+    }
+    log(format!(
+        "host={} encoders=[{}] test={} out={}",
+        &host_id()[..8.min(host_id().len())],
+        codecs.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "),
+        args.test,
+        args.output
+    ));
+
+    let mut listeners = Vec::new();
+    if let Ok(l) = TcpListener::bind(("::", args.port)).await {
+        listeners.push(l);
+    }
+    if let Ok(l) = TcpListener::bind(("0.0.0.0", args.port)).await {
+        listeners.push(l);
+    }
+    if listeners.is_empty() {
+        log(format!("FATAL: cannot bind port {}", args.port));
+        std::process::exit(1);
+    }
+    for l in &listeners {
+        if let Ok(a) = l.local_addr() {
+            log(format!("listening on {a}"));
+        }
+    }
+
+    for l in listeners {
+        let a = args.clone();
+        tokio::spawn(serve_on(l, a));
+    }
+
+    let _ = tokio::signal::ctrl_c().await;
+    log("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nal(header: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8, 0, 1, header];
+        v.extend_from_slice(payload);
+        v
+    }
+    fn sps() -> Vec<u8> { nal(0x67, &[0xAA, 0xBB]) }         // H.264 type 7
+    fn pps() -> Vec<u8> { nal(0x68, &[0xCC]) }               // H.264 type 8
+    /// IDR slice starting at macroblock 0 (`first_mb_in_slice` ue(v)=0 → 0x80).
+    fn idr(p: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x80];
+        v.extend_from_slice(p);
+        nal(0x65, &v)
+    }
+    /// Non-IDR slice starting at macroblock 0.
+    fn p_frame(p: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x80];
+        v.extend_from_slice(p);
+        nal(0x41, &v)
+    }
+    fn hevc_nal(kind: u8, payload: &[u8]) -> Vec<u8> {
+        // 2-byte HEVC NAL header: type<<1, then layer 0 / tid+1 = 1.
+        let mut v = vec![0u8, 0, 1, kind << 1, 0x01];
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn start_codes_never_scan_before_from() {
+        let b = [0u8, 0, 1, 0x65, 1, 2];
+        assert_eq!(find_start_code(&b, 0), Some((0, 3)));
+        // Fewer than 3 bytes left: must be None, NOT a backwards match.
+        assert_eq!(find_start_code(&b, 4), None);
+        assert_eq!(find_start_code(&b, 5), None);
+        assert_eq!(find_start_code(&b, 99), None);
+    }
+
+    #[test]
+    fn one_access_unit_per_vcl_nal_at_any_chunk_size() {
+        let stream: Vec<u8> = [sps(), pps(), idr(&[1, 2, 3]), p_frame(&[9, 9]), idr(&[7])].concat();
+        for chunk in [1usize, 2, 3, 7, 64, stream.len()] {
+            let mut sp = AnnexB::new(Codec::H264);
+            let mut aus = Vec::new();
+            for c in stream.chunks(chunk) {
+                aus.extend(sp.push(c));
+            }
+            aus.extend(sp.flush());
+            assert_eq!(aus.len(), 3, "chunk size {chunk}");
+            assert!(aus[0].key, "chunk size {chunk}");
+            assert!(!aus[1].key, "chunk size {chunk}");
+            assert!(aus[2].key, "chunk size {chunk}");
+            assert!(aus[1].data.ends_with(&[9, 9]), "chunk size {chunk}");
+            assert!(aus[2].data.ends_with(&[7]), "chunk size {chunk}");
+        }
+    }
+
+    #[test]
+    fn keyframe_without_params_gets_cached_params_prepended() {
+        let stream: Vec<u8> = [sps(), pps(), idr(&[1, 2, 3]), idr(&[6, 7])].concat();
+        let mut sp = AnnexB::new(Codec::H264);
+        let mut aus = sp.push(&stream);
+        aus.extend(sp.flush());
+        assert_eq!(aus.len(), 2);
+        assert!(aus[0].key && aus[1].key);
+        assert!(aus[1].data.starts_with(&[0, 0, 1, 0x67]), "SPS prepended");
+        assert!(aus[1].data.ends_with(&[6, 7]));
+    }
+
+    #[test]
+    fn no_phantom_units_on_slowly_growing_buffer() {
+        // Regression: tailing a file produces tiny appends; the old scan
+        // clamped backwards and re-emitted NALs, inflating frames ~8x.
+        let stream: Vec<u8> = [sps(), pps(), idr(&[1, 2, 3])].concat();
+        let mut sp = AnnexB::new(Codec::H264);
+        let mut aus = Vec::new();
+        for i in 0..stream.len() {
+            // grow one byte at a time, then call with empty slices in between
+            aus.extend(sp.push(&stream[i..=i]));
+            aus.extend(sp.push(&[]));
+            aus.extend(sp.push(&[]));
+        }
+        aus.extend(sp.flush());
+        assert_eq!(aus.len(), 1);
+    }
+
+    #[test]
+    fn groups_slices_of_one_frame_into_one_access_unit() {
+        // `tune=zerolatency` switches x264 to sliced threads: one NAL per
+        // slice, several per frame. Emitting one AU per NAL inflates the
+        // frame count ~16x and marks most of them restart points.
+        let idr0 = nal(0x65, &[0x80, 9]); // first_mb_in_slice = 0
+        let idr1 = nal(0x65, &[0x40, 8]); // first_mb_in_slice = 1
+        let p0 = nal(0x41, &[0x80, 1]);
+        let p1 = nal(0x41, &[0x40, 2]);
+        let p2 = nal(0x41, &[0x60, 3]); // first_mb_in_slice = 2
+        let stream: Vec<u8> = [sps(), pps(), idr0, idr1, p0, p1, p2].concat();
+
+        let mut sp = AnnexB::new(Codec::H264);
+        let mut aus = sp.push(&stream);
+        aus.extend(sp.flush());
+        assert_eq!(aus.len(), 2, "two frames made of five slice NALs");
+        assert!(aus[0].key);
+        assert!(!aus[1].key);
+        assert!(aus[0].data.ends_with(&[8]), "second IDR slice stays in AU 0");
+        assert!(aus[1].data.ends_with(&[3]), "third P slice stays in AU 1");
+    }
+
+    #[test]
+    fn hevc_groups_slices_by_pic_flag() {
+        // first_slice_segment_in_pic_flag: 1 starts a picture, 0 continues it.
+        let first = hevc_nal(19, &[0x80]);
+        let cont = hevc_nal(19, &[0x00]);
+        let stream: Vec<u8> = [
+            hevc_nal(33, &[0xAA]), // SPS
+            hevc_nal(34, &[0xBB]), // PPS
+            first,
+            cont,
+        ]
+        .concat();
+        let mut sp = AnnexB::new(Codec::Hevc);
+        let mut aus = sp.push(&stream);
+        aus.extend(sp.flush());
+        assert_eq!(aus.len(), 1);
+        assert!(aus[0].key, "IDR slice marks the whole AU as key");
+        assert!(aus[0].data.starts_with(&[0, 0, 1, 33 << 1]));
+    }
+
+    #[test]
+    fn frame_split_across_read_passes_is_not_lost() {
+        // Regression: the in-progress AU used to be a local in drain_units,
+        // so a frame whose last NAL landed at a chunk boundary was discarded.
+        let frame1: Vec<u8> = [sps(), pps(), idr(&[1])].concat();
+        let frame2: Vec<u8> = p_frame(&[2]);
+
+        let mut sp = AnnexB::new(Codec::H264);
+        let mut aus = Vec::new();
+        // first pass stops right after frame1's slice
+        aus.extend(sp.push(&frame1));
+        assert_eq!(aus.len(), 0, "frame1 still pending, not emitted yet");
+        // next pass starts frame2 -> frame1 must be emitted intact
+        aus.extend(sp.push(&frame2));
+        aus.extend(sp.flush());
+        assert_eq!(aus.len(), 2, "both frames survive the split");
+        assert!(aus[0].key);
+        assert!(aus[0].data.ends_with(&[0x80, 1]));
+        assert!(!aus[1].key);
+    }
+
+    #[test]
+    fn hevc_nal_classification() {        // HEVC: nal type lives in bits 1..=6 of the first header byte.
+        assert_eq!(classify(Codec::Hevc, 19 << 1), (19, true, true, false)); // IDR_W_RADL
+        assert_eq!(classify(Codec::Hevc, 1 << 1), (1, true, false, false)); // TRAIL_R
+        assert_eq!(classify(Codec::Hevc, 33 << 1), (33, false, false, true)); // SPS
+        assert_eq!(classify(Codec::Hevc, 32 << 1), (32, false, false, true)); // VPS
+        assert_eq!(classify(Codec::Hevc, 35 << 1), (35, false, false, false)); // AUD
+    }
+
+    #[test]
+    fn input_maps_into_output_rect() {
+        let g = Geometry { x: 4480, y: 0, width: 1920, height: 1080, scale: 2.0 };
+        assert_eq!(map_point(Some(g), 0.0, 0.0), (4480, 0));
+        // 1920 physical / scale 2 => 960 logical wide
+        assert_eq!(map_point(Some(g), 1.0, 1.0), (5440, 540));
+        assert_eq!(map_point(Some(g), 0.5, 0.5), (4960, 270));
+    }
+}
