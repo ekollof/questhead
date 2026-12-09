@@ -75,6 +75,7 @@ fn log(msg: impl AsRef<str>) {
 
 // ---- args -------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Args {
     port: u16,
     width: u32,
@@ -147,6 +148,14 @@ impl Args {
 fn state_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".local/share/questhead")
+}
+
+/// Remember which output to stream next time, so a replacement screen is
+/// reused instead of spawning a new one on every connect.
+fn remember_output(name: &str) {
+    let dir = state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("headless"), name);
 }
 
 fn host_id() -> String {
@@ -269,12 +278,21 @@ impl Shared {
     }
 
     /// Prefer the requested output; if another panel already has it, hand this
-    /// panel a free virtual screen, creating one if none is free.
+    /// panel a free virtual screen, creating one if none is free. A configured
+    /// output may also have been deleted between sessions, so recreate it.
     async fn pick(&self, wanted: &str, width: u32, height: u32) -> String {
-        if !self.busy(wanted) {
+        let outs = read_monitors().await;
+        let exists = outs.iter().any(|o| o.name == wanted);
+        if exists && !self.busy(wanted) {
             return wanted.to_string();
         }
-        let outs = read_monitors().await;
+        if !exists {
+            log(format!("{wanted} no longer exists, creating a replacement"));
+            if let Some(name) = create_headless(width, height).await {
+                remember_output(&name);
+                return name;
+            }
+        }
         for o in outs.iter().filter(|o| o.is_virtual()) {
             if !self.busy(&o.name) {
                 log(format!("{wanted} is in use, giving this panel {}", o.name));
@@ -284,8 +302,7 @@ impl Shared {
         if let Some(name) = create_headless(width, height).await {
             log(format!("{wanted} is in use, spawned {name} for this panel"));
             return name;
-        }
-        wanted.to_string()
+        }        wanted.to_string()
     }
 }
 
@@ -1394,6 +1411,7 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                             shared.release(&current);
                             current = name.clone();
                             shared.claim(&current);
+                            remember_output(&current);
                             let g = query_output(&current);
                             let (w, h) = g.map(|g| (g.width, g.height)).unwrap_or((width, height));
                             log(format!("switch to {current} ({w}x{h})"));
@@ -1428,6 +1446,7 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                             shared.release(&current);
                             current = name.clone();
                             shared.claim(&current);
+                            remember_output(&current);
                             let g = query_output(&current);
                             let (gw, gh) = g.map(|g| (g.width, g.height)).unwrap_or((w, h));
                             *geom_shared.lock().unwrap() = g;
@@ -1572,6 +1591,18 @@ async fn main() {
     for dep in ["wf-recorder", "ffmpeg", "hyprctl"] {
         if !have(dep) && !(args.test && dep != "ffmpeg") {
             log(format!("warning: {dep} not found on PATH"));
+        }
+    }
+    // A previously recorded screen may have been deleted; start from the
+    // recorded name and let the picker recreate it if it is gone.
+    let mut args = args;
+    if let Ok(name) = std::fs::read_to_string(state_dir().join("headless")) {
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            if name != args.output {
+                log(format!("using recorded output {name}"));
+            }
+            args = Arc::new(Args { output: name, ..(*args).clone() });
         }
     }
     log(format!(
