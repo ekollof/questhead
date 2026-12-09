@@ -115,7 +115,7 @@ impl Args {
             bitrate_mbps: env_or("QH_BITRATE", 20),
             codec: env_str("QH_CODEC", "auto"),
             encoder: env_str("QH_ENCODER", "auto"),
-            output: env_str("QH_OUTPUT", "HEADLESS-1"),
+            output: env_str("QH_OUTPUT", ""),
             test: false,
         };
         let mut it = std::env::args().skip(1);
@@ -167,9 +167,12 @@ fn state_dir() -> PathBuf {
     PathBuf::from(home).join(".local/share/questhead")
 }
 
-/// Remember which output to stream next time, so a replacement screen is
-/// reused instead of spawning a new one on every connect.
+/// Remember which physical output to stream next time. Virtual screens are
+/// deliberately not remembered: a fresh server must start on real monitors.
 fn remember_output(name: &str) {
+    if name.contains("HEADLESS") {
+        return;
+    }
     let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join("headless"), name);
@@ -380,22 +383,34 @@ impl Shared {
         self.active.lock().unwrap().get(name).copied().unwrap_or(0) > 0
     }
 
-    /// Prefer the requested output; if another panel already has it, hand this
-    /// panel a free virtual screen, creating one if none is free. A configured
-    /// output may also have been deleted between sessions, so recreate it.
+    /// Prefer the requested output. With no request (or a stale name), start on
+    /// a physical monitor. A virtual screen is only created for an explicit
+    /// HEADLESS request or for a second panel whose screen is already busy.
     async fn pick(&self, wanted: &str, width: u32, height: u32) -> String {
         let outs = read_monitors().await;
         let exists = outs.iter().any(|o| o.name == wanted);
         if exists && !self.busy(wanted) {
             return wanted.to_string();
         }
-        if !exists {
+
+        let explicit_virtual = wanted.contains("HEADLESS");
+        if !exists && !wanted.is_empty() && explicit_virtual {
             log(format!("{wanted} no longer exists, creating a replacement"));
             if let Some(name) = create_headless(width, height).await {
+                return name;
+            }
+        }
+        if !exists || wanted.is_empty() {
+            // First screen: use a real monitor, the focused one first.
+            if let Some(name) = self.free_physical(&outs) {
+                log(format!("using physical output {name}"));
                 remember_output(&name);
                 return name;
             }
         }
+
+        // Requested screen is busy (another panel has it), or every physical
+        // monitor is taken: give this panel its own virtual screen.
         for o in outs.iter().filter(|o| o.is_virtual()) {
             if !self.busy(&o.name) {
                 log(format!("{wanted} is in use, giving this panel {}", o.name));
@@ -405,7 +420,19 @@ impl Shared {
         if let Some(name) = create_headless(width, height).await {
             log(format!("{wanted} is in use, spawned {name} for this panel"));
             return name;
-        }        wanted.to_string()
+        }
+        if wanted.is_empty() {
+            outs.first().map(|o| o.name.clone()).unwrap_or_default()
+        } else {
+            wanted.to_string()
+        }
+    }
+
+    fn free_physical(&self, outs: &[OutputInfo]) -> Option<String> {
+        outs.iter()
+            .filter(|o| !o.is_virtual() && !self.busy(&o.name))
+            .max_by_key(|o| o.focused)
+            .map(|o| o.name.clone())
     }
 }
 
@@ -416,6 +443,7 @@ struct OutputInfo {
     height: u32,
     x: i64,
     scale: f64,
+    focused: bool,
 }
 
 impl OutputInfo {
@@ -443,6 +471,7 @@ async fn read_monitors() -> Vec<OutputInfo> {
             height: m.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             x: m.get("x").and_then(|x| x.as_i64()).unwrap_or(0),
             scale: m.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.0),
+            focused: m.get("focused").and_then(|x| x.as_bool()).unwrap_or(false),
         });
     }
     res
@@ -1927,12 +1956,12 @@ async fn main() {
             log(format!("warning: {dep} not found on PATH"));
         }
     }
-    // A previously recorded screen may have been deleted; start from the
-    // recorded name and let the picker recreate it if it is gone.
+    // Reuse the last physical screen. Virtual names are ignored so a fresh
+    // server never starts by recreating a headless output.
     let mut args = args;
     if let Ok(name) = std::fs::read_to_string(state_dir().join("headless")) {
         let name = name.trim().to_string();
-        if !name.is_empty() {
+        if !name.is_empty() && !name.contains("HEADLESS") {
             if name != args.output {
                 log(format!("using recorded output {name}"));
             }
