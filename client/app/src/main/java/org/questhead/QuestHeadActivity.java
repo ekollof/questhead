@@ -80,6 +80,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     ArrayAdapter<String> adapter;
     TextView status;
     SurfaceView surface;
+    AspectFrame surfaceBox;
     ListView list;
     LinearLayout keyStrip;
     FrameLayout keyBar;
@@ -148,6 +149,51 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         }
     }
 
+    /**
+     * Keeps the video at its true aspect ratio inside the panel.
+     *
+     * Without this the Surface is stretched to the panel's shape, so a 21:9
+     * ultrawide arrives squashed into whatever rectangle the window happens to
+     * be. The pointer ring lives in this same view, so touch coordinates stay
+     * aligned with the picture.
+     */
+    static class AspectFrame extends FrameLayout {
+        private double aspect = 16.0 / 9.0;
+
+        AspectFrame(Context c) {
+            super(c);
+        }
+
+        void setAspect(double a) {
+            if (a > 0.05 && Math.abs(a - aspect) > 0.001) {
+                aspect = a;
+                requestLayout();
+            }
+        }
+
+        @Override protected void onMeasure(int wSpec, int hSpec) {
+            int w = MeasureSpec.getSize(wSpec);
+            int h = MeasureSpec.getSize(hSpec);
+            if (w > 0 && h > 0) {
+                double boxAspect = (double) w / (double) h;
+                int nw;
+                int nh;
+                if (boxAspect > aspect) {
+                    nh = h;                       // pillarbox
+                    nw = (int) Math.round(h * aspect);
+                } else {
+                    nw = w;                       // letterbox
+                    nh = (int) Math.round(w / aspect);
+                }
+                super.onMeasure(
+                        MeasureSpec.makeMeasureSpec(nw, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(nh, MeasureSpec.EXACTLY));
+                return;
+            }
+            super.onMeasure(wSpec, hSpec);
+        }
+    }
+
     PointerOverlay pointer;
     final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     final Runnable hidePointer = () -> { if (pointer != null) pointer.hide(); };
@@ -198,7 +244,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         // The pointer ring must share the video view's coordinate space, not
         // the whole window (status text above and the key strip below offset
         // and rescale it otherwise).
-        FrameLayout surfaceBox = new FrameLayout(this);
+        surfaceBox = new AspectFrame(this);
         surfaceBox.addView(surface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         pointer = new PointerOverlay(this);
@@ -207,9 +253,16 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         surfaceBox.addView(pointer, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        // Centring holder: the aspect-locked surface sits inside the free area.
+        FrameLayout videoHolder = new FrameLayout(this);
+        videoHolder.addView(surfaceBox, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER));
+
         content.addView(status);
         content.addView(list);
-        content.addView(surfaceBox, new LinearLayout.LayoutParams(
+        content.addView(videoHolder, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // ---- keyboard / shortcut strip (only while streaming) ----
@@ -1061,6 +1114,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             String codec = cfg.getString("codec");
             viewW = cfg.optInt("width", viewW);
             viewH = cfg.optInt("height", viewH);
+            setVideoAspect(viewW, viewH);
             Log.i(TAG, "config " + cfg + " via " + via);
 
             final JSONObject fcfg = cfg;
@@ -1113,6 +1167,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                             activeCodec == null ? "h264" : activeCodec);
                     viewW = newCfg.optInt("width", viewW);
                     viewH = newCfg.optInt("height", viewH);
+                    setVideoAspect(viewW, viewH);
                     Log.i(TAG, "reconfigure " + newCfg);
                     restartDecoder(newCodec);
                 } else if (type == T_OUTPUTS) {
@@ -1311,8 +1366,14 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         releaseDecoder();
     }
 
-    void releaseDecoder() {
-        try {
+    /** Match the panel to the incoming video so nothing is stretched. */
+    void setVideoAspect(int w, int h) {
+        if (w <= 0 || h <= 0 || surfaceBox == null) return;
+        Log.i(TAG, "video aspect " + w + "x" + h + " = " + ((double) w / h));
+        surfaceBox.setAspect((double) w / (double) h);
+    }
+
+    void releaseDecoder() {        try {
             if (decoder != null) {
                 decoder.stop();
                 decoder.release();
