@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Tunables live in an EnvironmentFile so the shell plugin can change them
+# without touching this unit. Missing file is fine (the "-" prefix).
+EnvironmentFile=-%h/.config/questhead/env
 # Installed by install.sh, which substitutes @REPO@ with the checkout path.
 ExecStart=@REPO@/questhead serve
 Restart=on-failure

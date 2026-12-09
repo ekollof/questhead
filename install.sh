@@ -114,12 +114,29 @@ fi
 # path. Serving on login is opt-in because encoding with no Quest connected
 # wastes CPU/GPU.
 UNIT_DIR="$HOME/.config/systemd/user"
-mkdir -p "$UNIT_DIR"
+mkdir -p "$UNIT_DIR" "$HOME/.config/questhead"
+[[ -f "$HOME/.config/questhead/env" ]] || cat > "$HOME/.config/questhead/env" <<'ENVFILE'
+QH_FPS=60
+QH_BITRATE=20
+QH_CODEC=auto
+QH_ENCODER=auto
+ENVFILE
 sed "s|@REPO@|$REPO|" "$REPO/systemd/questhead@.service" \
   > "$UNIT_DIR/questhead.service"
 systemctl --user daemon-reload 2>/dev/null || true
 echo "installed $UNIT_DIR/questhead.service (not enabled — opt-in):"
 echo "  systemctl --user enable --now questhead.service"
+
+# --- Omarchy bar widget (optional, only on Omarchy) ---
+if [[ -d "$HOME/.config/omarchy" && -d "$REPO/omarchy-plugin" ]]; then
+  PLUGIN_DIR="$HOME/.config/omarchy/plugins/io.github.ekollof.questhead"
+  mkdir -p "$(dirname "$PLUGIN_DIR")"
+  rm -rf "$PLUGIN_DIR"
+  cp -r "$REPO/omarchy-plugin" "$PLUGIN_DIR"
+  chmod +x "$PLUGIN_DIR/bin/questhead-ctl"
+  echo "installed bar widget: $PLUGIN_DIR"
+  echo "  add it with: omarchy bar put io.github.ekollof.questhead --section right"
+fi
 
 # --- verify ---
 echo "==> verifying"

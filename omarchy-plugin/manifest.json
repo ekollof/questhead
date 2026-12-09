@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.ekollof.questhead",
+  "name": "QuestHead",
+  "version": "0.1.0",
+  "author": "Emiel Kollof",
+  "license": "MIT",
+  "description": "Start and stop the QuestHead streaming server, manage virtual screens, and tune frame rate, bitrate, codec and encoder from the bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "QuestHead",
+    "description": "Quest 3 remote screens: server state, virtual screens, and stream tunables",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {},
+    "schema": []
+  }
+}

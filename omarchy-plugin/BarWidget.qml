@@ -1,0 +1,310 @@
+import QtQuick
+import Quickshell
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "omakit"
+
+BarWidget {
+  id: root
+  moduleName: "io.github.ekollof.questhead"
+
+  // One status object, read from a helper script. Nothing runs while the
+  // popup is closed except a slow refresh that keeps the bar icon honest.
+  property var status: null
+  property bool popupOpen: false
+  property string errorText: ""
+
+  readonly property bool running: status ? status.active === true : false
+  readonly property int clients: status ? Number(status.clients) : 0
+  readonly property string screenName: status && status.output ? status.output : ""
+
+  // md-cast_connected / md-cast_off
+  readonly property string glyph: running ? "\u{F0119}" : "\u{F078A}"
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  readonly property string helper: decodeURIComponent(
+    Qt.resolvedUrl("bin/questhead-ctl").toString().replace(/^file:\/\//, ""))
+
+  Component.onCompleted: refresh()
+
+  // Bar icon only needs a coarse view; the popup refreshes while visible.
+  Timer {
+    interval: 15000
+    running: !root.popupOpen
+    repeat: true
+    onTriggered: root.refresh()
+  }
+
+  Timer {
+    interval: 2000
+    running: root.popupOpen
+    repeat: true
+    onTriggered: root.refresh()
+  }
+
+  function refresh() {
+    if (statusRun.running) return
+    statusRun.start()
+  }
+
+  function runAction(action, arg1, arg2) {
+    if (actionRun.running) return
+    var cmd = root.helper === "" ? [] : [root.helper, action]
+    if (arg1 !== undefined) cmd.push(String(arg1))
+    if (arg2 !== undefined) cmd.push(String(arg2))
+    errorText = ""
+    actionRun.command = cmd
+    actionRun.start()
+  }
+
+  function applyStatus(result) {
+    if (result.state !== "ok") {
+      errorText = strings.t("error")
+      return
+    }
+    try {
+      var parsed = JSON.parse(result.stdout)
+      if (parsed && parsed.error) {
+        errorText = String(parsed.error)
+        return
+      }
+      status = parsed
+    } catch (e) {
+      errorText = strings.t("error")
+    }
+  }
+
+  Run {
+    id: statusRun
+    command: root.helper === "" ? [] : [root.helper, "status"]
+    deadlineMs: 5000
+    onFinished: result => root.applyStatus(result)
+  }
+
+  Run {
+    id: actionRun
+    command: []
+    deadlineMs: 30000
+    onFinished: result => {
+      root.applyStatus(result)
+      if (result.state === "ok") root.refresh()
+    }
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.glyph
+    tooltipText: root.running
+      ? strings.t("tooltip.running").arg(Commons.I18n.formatNumber(root.clients))
+      : strings.t("tooltip.stopped")
+    active: root.running
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) {
+        root.runAction(root.running ? "stop" : "start")
+        return
+      }
+      root.popupOpen = !root.popupOpen
+      if (root.popupOpen) root.refresh()
+    }
+  }
+
+  function close() { popupOpen = false }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(320))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    Column {
+      id: column
+      width: parent.width
+      spacing: Style.space(10)
+
+      // ---- header ----
+      Row {
+        width: parent.width
+        spacing: Style.space(8)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("title")
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+        }
+
+        Item { width: parent.width - 200; height: 1 }
+
+        Text {
+          textFormat: Text.PlainText
+          text: root.running ? strings.t("status.running") : strings.t("status.stopped")
+          color: root.running ? Commons.Color.popups.text
+                              : Util.alpha(Commons.Color.popups.text, 0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+        }
+      }
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        text: root.errorText !== ""
+          ? root.errorText
+          : strings.t("status.screen") + ": " + (root.screenName === "" ? strings.t("status.none") : root.screenName)
+            + (root.status && root.status.mode ? "  " + root.status.mode : "")
+        color: root.errorText !== "" ? Commons.Color.urgent
+                                     : Util.alpha(Commons.Color.popups.text, 0.55)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+
+      // ---- server ----
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          text: root.running ? strings.t("action.stop") : strings.t("action.start")
+          onClicked: root.runAction(root.running ? "stop" : "start")
+        }
+        Button {
+          text: strings.t("action.restart")
+          enabled: root.running
+          onClicked: root.runAction("restart")
+        }
+      }
+
+      // ---- virtual screens ----
+      Text {
+        textFormat: Text.PlainText
+        text: strings.t("screens.title")
+        color: Util.alpha(Commons.Color.popups.text, 0.55)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          text: strings.t("screens.on")
+          onClicked: root.runAction("screen", "on", "1920x1080@60")
+        }
+        Button {
+          text: strings.t("screens.wide")
+          onClicked: root.runAction("screen", "on", "2560x1080@60")
+        }
+        Button {
+          text: strings.t("screens.off")
+          onClicked: root.runAction("screen", "off")
+        }
+      }
+
+      // ---- tunables ----
+      Text {
+        textFormat: Text.PlainText
+        text: strings.t("tuning.title")
+        color: Util.alpha(Commons.Color.popups.text, 0.55)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+
+      Grid {
+        width: parent.width
+        columns: 2
+        rowSpacing: Style.space(6)
+        columnSpacing: Style.space(10)
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("tuning.fps")
+          color: Util.alpha(Commons.Color.popups.text, 0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        Row {
+          spacing: Style.space(4)
+          Repeater {
+            model: [30, 60]
+            Button {
+              text: String(modelData)
+              active: root.status && Number(root.status.fps) === modelData
+              onClicked: root.runAction("set", "QH_FPS", modelData)
+            }
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("tuning.bitrate")
+          color: Util.alpha(Commons.Color.popups.text, 0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        Row {
+          spacing: Style.space(4)
+          Repeater {
+            model: [10, 20, 30]
+            Button {
+              text: String(modelData)
+              active: root.status && Number(root.status.bitrate) === modelData
+              onClicked: root.runAction("set", "QH_BITRATE", modelData)
+            }
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("tuning.codec")
+          color: Util.alpha(Commons.Color.popups.text, 0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        Row {
+          spacing: Style.space(4)
+          Repeater {
+            model: ["auto", "h264", "hevc"]
+            Button {
+              text: modelData
+              active: root.status && String(root.status.codec) === modelData
+              onClicked: root.runAction("set", "QH_CODEC", modelData)
+            }
+          }
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("tuning.encoder")
+          color: Util.alpha(Commons.Color.popups.text, 0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        Row {
+          spacing: Style.space(4)
+          Repeater {
+            model: ["auto", "vaapi", "x264"]
+            Button {
+              text: modelData
+              active: root.status && String(root.status.encoder) === modelData
+              onClicked: root.runAction("set", "QH_ENCODER", modelData)
+            }
+          }
+        }
+      }
+    }
+  }
+}

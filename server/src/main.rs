@@ -88,17 +88,34 @@ struct Args {
     test: bool,
 }
 
+fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_str(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
 impl Args {
     fn parse() -> Result<Args, String> {
+        // Environment defaults let the shell plugin tune the service through
+        // an EnvironmentFile instead of rewriting ExecStart. CLI flags still win.
         let mut a = Args {
-            port: 7710,
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            bitrate_mbps: 20,
-            codec: "auto".into(),
-            encoder: "auto".into(),
-            output: "HEADLESS-1".into(),
+            port: env_or("QH_PORT", 7710),
+            width: env_or("QH_WIDTH", 1920),
+            height: env_or("QH_HEIGHT", 1080),
+            fps: env_or("QH_FPS", 60),
+            bitrate_mbps: env_or("QH_BITRATE", 20),
+            codec: env_str("QH_CODEC", "auto"),
+            encoder: env_str("QH_ENCODER", "auto"),
+            output: env_str("QH_OUTPUT", "HEADLESS-1"),
             test: false,
         };
         let mut it = std::env::args().skip(1);

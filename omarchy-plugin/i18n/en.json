@@ -1,0 +1,22 @@
+{
+  "title": "QuestHead",
+  "tooltip.running": "QuestHead streaming (%1 client(s))",
+  "tooltip.stopped": "QuestHead server stopped",
+  "status.running": "Streaming",
+  "status.stopped": "Stopped",
+  "status.screen": "Screen",
+  "status.none": "none",
+  "action.start": "Start",
+  "action.stop": "Stop",
+  "action.restart": "Restart",
+  "screens.title": "Virtual screens",
+  "screens.on": "New 1080p",
+  "screens.wide": "New 21:9",
+  "screens.off": "Remove all",
+  "tuning.title": "Stream",
+  "tuning.fps": "FPS",
+  "tuning.bitrate": "Mbps",
+  "tuning.codec": "Codec",
+  "tuning.encoder": "Encoder",
+  "error": "Command failed"
+}
