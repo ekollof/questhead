@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 // ---- protocol ---------------------------------------------------------------
@@ -33,6 +33,12 @@ const T_VIDEO: u8 = 0x02;
 const T_INPUT: u8 = 0x11;
 const T_REFUSE: u8 = 0x18;
 const T_ERROR: u8 = 0x04;
+// Output management (the slide-out menu): list / select / spawn / remove.
+const T_LIST_OUTPUTS: u8 = 0x20;
+const T_OUTPUTS: u8 = 0x21;
+const T_SELECT_OUTPUT: u8 = 0x22;
+const T_SPAWN_OUTPUT: u8 = 0x23;
+const T_REMOVE_OUTPUT: u8 = 0x24;
 
 const MAX_MSG: u32 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -233,15 +239,132 @@ fn query_output(name: &str) -> Option<Geometry> {
     None
 }
 
+// ---- outputs ----------------------------------------------------------------
+
+#[derive(Clone)]
+struct OutputInfo {
+    name: String,
+    width: u32,
+    height: u32,
+    x: i64,
+    scale: f64,
+}
+
+impl OutputInfo {
+    fn is_virtual(&self) -> bool {
+        self.name.contains("HEADLESS")
+    }
+}
+
+async fn read_monitors() -> Vec<OutputInfo> {
+    let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output().await else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let mut res = Vec::new();
+    for m in v.as_array().into_iter().flatten() {
+        let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        res.push(OutputInfo {
+            name: name.to_string(),
+            width: m.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            height: m.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            x: m.get("x").and_then(|x| x.as_i64()).unwrap_or(0),
+            scale: m.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.0),
+        });
+    }
+    res
+}
+
+fn outputs_payload(current: &str, outs: &[OutputInfo]) -> Value {
+    let arr: Vec<Value> = outs
+        .iter()
+        .map(|o| {
+            json!({
+                "name": o.name,
+                "width": o.width,
+                "height": o.height,
+                "scale": o.scale,
+                "kind": if o.is_virtual() { "virtual" } else { "physical" },
+            })
+        })
+        .collect();
+    json!({ "current": current, "outputs": arr })
+}
+
+/// Create a headless output, size it, and place it right of everything else.
+async fn create_headless(width: u32, height: u32) -> Option<String> {
+    let before: Vec<String> = read_monitors().await.into_iter().map(|o| o.name).collect();
+    let _ = Command::new("hyprctl")
+        .args(["output", "create", "headless"])
+        .output()
+        .await;
+
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = read_monitors().await;
+        let Some(new) = now
+            .iter()
+            .find(|o| !before.contains(&o.name) && o.is_virtual())
+        else {
+            continue;
+        };
+        let right = now
+            .iter()
+            .filter(|x| x.name != new.name)
+            .map(|x| x.x + x.width as i64)
+            .max()
+            .unwrap_or(0);
+        // Hyprland 0.57's Lua provider is the only working way to set a mode.
+        let lua = format!(
+            "hl.monitor({{output=\"{}\", mode=\"{}x{}@60\", position=\"{}x0\", scale=1}})",
+            new.name, width, height, right
+        );
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", &lua])
+            .output()
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return Some(new.name.clone());
+    }
+    None
+}
+
+async fn remove_output(name: &str) -> bool {
+    if !name.contains("HEADLESS") {
+        return false; // never tear down a physical monitor
+    }
+    Command::new("hyprctl")
+        .args(["output", "remove", name])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 // ---- capture ----------------------------------------------------------------
 
-enum Reader {
-    Pipe(ChildStdout),
+/// Events flowing into the session loop. Chunks and control commands share one
+/// channel so the loop can swap capture sources without borrowing gymnastics.
+enum Ev {
+    Chunk(Vec<u8>),
+    Cmd(Cmd),
+    Eof,
+}
+
+enum Cmd {
+    List,
+    Select(String),
+    Spawn(u32, u32),
+    Remove(String),
 }
 
 struct Capture {
     child: Child,
-    reader: Reader,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -250,6 +373,7 @@ fn build_capture(
     codec: Codec,
     width: u32,
     height: u32,
+    output: &str,
 ) -> Vec<String> {
     let br = format!("{}M", args.bitrate_mbps);
     let fps = args.fps.to_string();
@@ -306,7 +430,7 @@ fn build_capture(
     let mut cmd: Vec<String> = vec![
         "wf-recorder".into(),
         "-o".into(),
-        args.output.clone(),
+        output.to_string(),
         "-r".into(),
         fps,
         "-D".into(), // constant framerate: damage tracking starves static screens
@@ -344,7 +468,10 @@ fn build_capture(
     cmd
 }
 
-async fn spawn_capture(cmdline: &[String]) -> std::io::Result<Capture> {
+async fn spawn_capture(
+    cmdline: &[String],
+    tx: tokio::sync::mpsc::Sender<Ev>,
+) -> std::io::Result<Capture> {
     let mut c = Command::new(&cmdline[0]);
     c.args(&cmdline[1..]);
     c.stdout(Stdio::piped());
@@ -381,25 +508,29 @@ async fn spawn_capture(cmdline: &[String]) -> std::io::Result<Capture> {
         });
     }
 
-    let reader = Reader::Pipe(child.stdout.take().expect("piped stdout"));
+    // Pump stdout into the session channel, so switching sources is just
+    // "kill this child, start another" with no shared reader state.
+    if let Some(mut out) = child.stdout.take() {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; READ_CHUNK];
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(Ev::Chunk(buf[..n].to_vec())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(Ev::Eof).await;
+        });
+    }
 
-    Ok(Capture { child, reader, stderr_tail: tail })
+    Ok(Capture { child, stderr_tail: tail })
 }
 
 impl Capture {
-    /// Fill `buf` with the next bytes. `false` = stream ended.
-    async fn read_chunk(&mut self, buf: &mut Vec<u8>) -> std::io::Result<bool> {
-        buf.clear();
-        buf.resize(READ_CHUNK, 0);
-        match &mut self.reader {
-            Reader::Pipe(p) => {
-                let n = p.read(buf).await?;
-                buf.truncate(n);
-                Ok(n > 0)
-            }
-        }
-    }
-
     async fn shutdown(&mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
@@ -888,8 +1019,9 @@ async fn inject(
 
 async fn input_loop(
     mut rd: OwnedReadHalf,
-    geom: Option<Geometry>,
+    geom: Arc<std::sync::Mutex<Option<Geometry>>>,
     closed: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::Sender<Ev>,
 ) {
     let have_ydotool = have("ydotool");
     let mut cal: Option<Cal> = None;
@@ -909,6 +1041,39 @@ async fn input_loop(
             closed.store(true, Ordering::SeqCst);
             return;
         };
+        // ---- output management ----
+        match t {
+            T_LIST_OUTPUTS => {
+                let _ = tx.send(Ev::Cmd(Cmd::List)).await;
+                continue;
+            }
+            T_SELECT_OUTPUT => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                    if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                        let _ = tx.send(Ev::Cmd(Cmd::Select(name.to_string()))).await;
+                    }
+                }
+                continue;
+            }
+            T_SPAWN_OUTPUT => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                    let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(1920) as u32;
+                    let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(1080) as u32;
+                    let _ = tx.send(Ev::Cmd(Cmd::Spawn(w, h))).await;
+                }
+                continue;
+            }
+            T_REMOVE_OUTPUT => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
+                    if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                        let _ = tx.send(Ev::Cmd(Cmd::Remove(name.to_string()))).await;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+
         if t == T_REFUSE {
             log(format!("client refuses codec: {}", String::from_utf8_lossy(&payload)));
             closed.store(true, Ordering::SeqCst);
@@ -925,7 +1090,8 @@ async fn input_loop(
                 if n <= 5 || n % 25 == 0 {
                     log(format!("input #{n}: {v}"));
                 }
-                inject(&v, geom, have_ydotool, &mut cal).await
+                let g = *geom.lock().unwrap();
+                inject(&v, g, have_ydotool, &mut cal).await
             }
             Err(e) => log(format!("bad input json: {e}")),
         }
@@ -1062,20 +1228,25 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
         hello.get("panel").and_then(|v| v.as_str()).unwrap_or("?")
     ));
 
-    let cfg = json!({
-        "codec": codec.as_str(),
-        "width": width,
-        "height": height,
-        "fps": args.fps,
-        "bitrate": args.bitrate_mbps,
-    });
-    if send_msg(&mut wr, T_CONFIG, cfg.to_string().as_bytes()).await.is_err() {
+    let cfg_json = |w: u32, h: u32| {
+        json!({
+            "codec": codec.as_str(),
+            "width": w,
+            "height": h,
+            "fps": args.fps,
+            "bitrate": args.bitrate_mbps,
+        })
+        .to_string()
+    };
+    if send_msg(&mut wr, T_CONFIG, cfg_json(width, height).as_bytes()).await.is_err() {
         return;
     }
 
-    let cmdline = build_capture(&args, codec, width, height);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Ev>(64);
+    let mut current = args.output.clone();
+    let cmdline = build_capture(&args, codec, width, height, &current);
     log(format!("capture: {}", cmdline.join(" ")));
-    let mut cap = match spawn_capture(&cmdline).await {
+    let mut cap = match spawn_capture(&cmdline, tx.clone()).await {
         Ok(c) => c,
         Err(e) => {
             log(format!("capture failed to start: {e}"));
@@ -1084,11 +1255,20 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
         }
     };
 
+    let geom_shared = Arc::new(std::sync::Mutex::new(geom));
     let closed = Arc::new(AtomicBool::new(false));
-    tokio::spawn(input_loop(rd, geom, closed.clone()));
+    tokio::spawn(input_loop(rd, geom_shared.clone(), closed.clone(), tx.clone()));
+
+    // Tell the client what it can switch to, straight away.
+    let outs = read_monitors().await;
+    let _ = send_msg(
+        &mut wr,
+        T_OUTPUTS,
+        outputs_payload(&current, &outs).to_string().as_bytes(),
+    )
+    .await;
 
     let mut splitter = AnnexB::new(codec);
-    let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let fd = wr.as_ref().as_raw_fd();
     let mut st = Streamer {
         wr: &mut wr,
@@ -1106,19 +1286,95 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
             log("client closed the input channel");
             break;
         }
-        let more = match cap.read_chunk(&mut buf).await {
-            Ok(more) => more,
-            Err(e) => {
-                log(format!("capture read error: {e}"));
+        match rx.recv().await {
+            None | Some(Ev::Eof) => {
+                log("capture ended");
                 break;
             }
-        };
-        if !more {
-            log("capture ended");
-            break;
-        }
-        if !st.emit(splitter.push(&buf)).await {
-            break;
+            Some(Ev::Chunk(chunk)) => {
+                if !st.emit(splitter.push(&chunk)).await {
+                    break;
+                }
+            }
+            Some(Ev::Cmd(cmd)) => {
+                match cmd {
+                    Cmd::List => {}
+                    Cmd::Select(name) => {
+                        let outs = read_monitors().await;
+                        if !outs.iter().any(|o| o.name == name) {
+                            log(format!("select: no such output {name}"));
+                        } else if name != current {
+                            cap.shutdown().await;
+                            current = name.clone();
+                            let g = query_output(&current);
+                            let (w, h) = g.map(|g| (g.width, g.height)).unwrap_or((width, height));
+                            log(format!("switch to {current} ({w}x{h})"));
+                            *geom_shared.lock().unwrap() = g;
+                            splitter = AnnexB::new(codec);
+                            st.seen_key = false;
+                            st.need_key = true;
+                            if send_msg(st.wr, T_CONFIG, cfg_json(w, h).as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let cmdline = build_capture(&args, codec, w, h, &current);
+                            log(format!("capture: {}", cmdline.join(" ")));
+                            match spawn_capture(&cmdline, tx.clone()).await {
+                                Ok(c) => cap = c,
+                                Err(e) => {
+                                    log(format!("capture failed: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Cmd::Spawn(w, h) => {
+                        log(format!("spawn {w}x{h} headless output"));
+                        if let Some(name) = create_headless(w, h).await {
+                            log(format!("created {name}"));
+                            // Switch to it as well: that is what the user asked for.
+                            cap.shutdown().await;
+                            current = name.clone();
+                            let g = query_output(&current);
+                            let (gw, gh) = g.map(|g| (g.width, g.height)).unwrap_or((w, h));
+                            *geom_shared.lock().unwrap() = g;
+                            splitter = AnnexB::new(codec);
+                            st.seen_key = false;
+                            st.need_key = true;
+                            let _ = send_msg(st.wr, T_CONFIG, cfg_json(gw, gh).as_bytes()).await;
+                            let cmdline = build_capture(&args, codec, gw, gh, &current);
+                            log(format!("capture: {}", cmdline.join(" ")));
+                            if let Ok(c) = spawn_capture(&cmdline, tx.clone()).await {
+                                cap = c;
+                            }
+                        } else {
+                            log("spawn failed");
+                        }
+                    }
+                    Cmd::Remove(name) => {
+                        if name == current {
+                            log("refusing to remove the output being streamed");
+                        } else if remove_output(&name).await {
+                            log(format!("removed {name}"));
+                        } else {
+                            log(format!("could not remove {name}"));
+                        }
+                    }
+                }
+                let outs = read_monitors().await;
+                if send_msg(
+                    st.wr,
+                    T_OUTPUTS,
+                    outputs_payload(&current, &outs).to_string().as_bytes(),
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
     // Send the trailing frame the splitter was still holding.

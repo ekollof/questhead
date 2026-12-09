@@ -29,6 +29,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.json.JSONObject;
@@ -63,6 +64,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     static final String TAG = "QuestHead";
     static final int T_HELLO = 0x10, T_CONFIG = 0x01, T_VIDEO = 0x02,
             T_INPUT = 0x11, T_REFUSE = 0x18, T_ERROR = 0x04;
+    static final int T_LIST_OUTPUTS = 0x20, T_OUTPUTS = 0x21,
+            T_SELECT_OUTPUT = 0x22, T_SPAWN_OUTPUT = 0x23, T_REMOVE_OUTPUT = 0x24;
 
     // Linux evdev codes (the server forwards them to ydotool verbatim).
     static final int K_ESC = 1, K_TAB = 15, K_ENTER = 28, K_BACKSPACE = 14;
@@ -88,6 +91,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     volatile Session session;
     volatile boolean connecting;
+    volatile boolean surfaceReady;
+    String activeCodec;   // codec of the running decoder, for surface recreation
     Thread netThread;
     Thread inputThread;
     /** Framed input messages awaiting the socket. Written off the UI thread. */
@@ -906,7 +911,9 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                     && SystemClock.uptimeMillis() - t0 < 5000) {
                 Thread.sleep(50);
             }
-            Log.i(TAG, "surface valid=" + surface.getHolder().getSurface().isValid());
+            boolean valid = surface.getHolder().getSurface().isValid();
+            surfaceReady = valid;
+            Log.i(TAG, "surface valid=" + valid);
             startDecoder(codec);
 
             sock.setSoTimeout(0);
@@ -953,13 +960,20 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         // in-band before each keyframe — what MediaCodec wants.
         decoder = MediaCodec.createDecoderByType(mime);
         MediaFormat fmt = MediaFormat.createVideoFormat(mime, viewW, viewH);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            // Lets the decoder emit as soon as a frame is ready instead of
+            // batching, which shaves a frame or two off display latency.
+            try { fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Exception ignored) {}
+        }
         decoder.configure(fmt, surface.getHolder().getSurface(), null, 0);
         decoder.start();
+        activeCodec = codec;
         Log.i(TAG, "decoder started " + mime + " " + viewW + "x" + viewH);
     }
 
     /** @return true when the access unit was handed to the decoder. */
     boolean feedDecoder(byte[] data, int off, int len, long pts, int flags) {
+        if (decoder == null || !surfaceReady) return false;
         try {
             int idx = -1;
             long deadline = SystemClock.uptimeMillis() + 200;
@@ -1091,14 +1105,60 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         Session s = session;
         session = null;
         if (s != null) s.close();
-        try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Exception ignored) {}
-        decoder = null;
+        activeCodec = null;
+        releaseDecoder();
         connecting = false;
     }
 
-    @Override public void surfaceCreated(SurfaceHolder h) {}
-    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
-    @Override public void surfaceDestroyed(SurfaceHolder h) {}
+    @Override public void surfaceCreated(SurfaceHolder h) {
+        surfaceReady = true;
+        Log.i(TAG, "surface created");
+        // The panel's Surface is destroyed when you switch to the Horizon
+        // navigator. MediaCodec stays bound to the dead Surface and renders
+        // nowhere, which is the "comes back black" bug — rebuild the decoder.
+        if (activeCodec != null) restartDecoder(activeCodec);
+    }
+
+    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {
+        surfaceReady = true;
+    }
+
+    @Override public void surfaceDestroyed(SurfaceHolder h) {
+        surfaceReady = false;
+        Log.i(TAG, "surface destroyed — releasing decoder");
+        releaseDecoder();
+    }
+
+    void releaseDecoder() {
+        try {
+            if (decoder != null) {
+                decoder.stop();
+                decoder.release();
+            }
+        } catch (Exception ignored) {
+        }
+        decoder = null;
+    }
+
+    void restartDecoder(String codec) {
+        if (!surfaceReady || !surface.getHolder().getSurface().isValid()) {
+            Log.i(TAG, "cannot restart decoder yet, surface not ready");
+            return;
+        }
+        releaseDecoder();
+        try {
+            startDecoder(codec);
+            Log.i(TAG, "decoder restarted on new surface");
+        } catch (Exception e) {
+            Log.e(TAG, "decoder restart failed", e);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        Log.i(TAG, "onResume surfaceReady=" + surfaceReady + " codec=" + activeCodec);
+        if (activeCodec != null && surfaceReady) restartDecoder(activeCodec);
+    }
 
     @Override protected void onDestroy() {
         try { if (discovery != null) nsd.stopServiceDiscovery(discovery); } catch (Exception ignored) {}
