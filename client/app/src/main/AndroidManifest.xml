@@ -24,6 +24,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- Horizon OS panel sizing: 1024x640dp is the recommended
+                 landscape default. Per-panel aspect locking is only available
+                 to Spatial SDK panels, so the app letterboxes instead. -->
+            <layout
+                android:defaultWidth="1024dp"
+                android:defaultHeight="640dp"
+                android:minWidth="640dp"
+                android:minHeight="360dp" />
         </activity>
     </application>
 </manifest>

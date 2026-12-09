@@ -575,10 +575,19 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         try {
             Intent i = new Intent(this, QuestHeadActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+                    | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
                     | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-            startActivity(i);
-            Log.i(TAG, "requested new window");
+            // Best-effort: ask for a window shaped like the current video.
+            // Horizon may ignore launch bounds for panels; the in-panel
+            // letterboxing covers that case.
+            android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+            float density = getResources().getDisplayMetrics().density;
+            int w = (int) (1024 * density);
+            double aspect = (viewH > 0) ? (double) viewW / (double) viewH : 16.0 / 9.0;
+            int h = (int) Math.round(w / aspect);
+            opts.setLaunchBounds(new android.graphics.Rect(0, 0, w, h));
+            startActivity(i, opts.toBundle());
+            Log.i(TAG, "requested new window " + w + "x" + h);
         } catch (Exception e) {
             Log.e(TAG, "new window failed", e);
         }
@@ -894,27 +903,23 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
      * Quest Touch controller buttons. There is no physical right/middle mouse
      * button, so the controller stands in for them:
      *   A / R1 / right trigger  -> left click
-     *   B / L1 / left trigger   -> right click
-     *   Y                       -> middle click
+     *   L1 / left trigger       -> right click
      *   X                       -> Escape
      *   Start                   -> Super (host launcher)
      *   Select                  -> Alt+Tab
+     *
+     * B and Y are deliberately NOT mapped: Horizon OS uses them as the system
+     * back button, so binding a mouse button to them fights the OS.
      */
     void handleGamepadButton(int keyCode, boolean down) {
         if (!down) return;
         switch (keyCode) {
             case KeyEvent.KEYCODE_BUTTON_A:
             case KeyEvent.KEYCODE_BUTTON_R1:
-            case KeyEvent.KEYCODE_BUTTON_THUMBR:
                 clickAt(1);
                 break;
-            case KeyEvent.KEYCODE_BUTTON_B:
             case KeyEvent.KEYCODE_BUTTON_L1:
-            case KeyEvent.KEYCODE_BUTTON_THUMBL:
                 clickAt(3);
-                break;
-            case KeyEvent.KEYCODE_BUTTON_Y:
-                clickAt(2);
                 break;
             case KeyEvent.KEYCODE_BUTTON_X:
                 sendKey(K_ESC);
