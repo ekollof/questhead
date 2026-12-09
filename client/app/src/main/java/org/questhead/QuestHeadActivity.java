@@ -240,6 +240,129 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     // ---- keyboard -----------------------------------------------------------
 
+    // Android KeyEvent -> Linux evdev, so chords reach the host as real keys.
+    static final int[] LETTER_EVDEV = {
+            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,          // a-m
+            49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,          // n-z
+    };
+    static final int[] DIGIT_EVDEV = {11, 2, 3, 4, 5, 6, 7, 8, 9, 10};    // 0-9
+
+    static int evdevFor(int keyCode) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+            return LETTER_EVDEV[keyCode - KeyEvent.KEYCODE_A];
+        }
+        if (keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9) {
+            return DIGIT_EVDEV[keyCode - KeyEvent.KEYCODE_0];
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_SPACE: return 57;
+            case KeyEvent.KEYCODE_ENTER: return K_ENTER;
+            case KeyEvent.KEYCODE_DEL: return K_BACKSPACE;
+            case KeyEvent.KEYCODE_FORWARD_DEL: return 111;
+            case KeyEvent.KEYCODE_TAB: return K_TAB;
+            case KeyEvent.KEYCODE_ESCAPE: return K_ESC;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return K_LEFT;
+            case KeyEvent.KEYCODE_DPAD_UP: return K_UP;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return K_DOWN;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return K_RIGHT;
+            case KeyEvent.KEYCODE_MOVE_HOME: return 102;
+            case KeyEvent.KEYCODE_MOVE_END: return 107;
+            case KeyEvent.KEYCODE_PAGE_UP: return 104;
+            case KeyEvent.KEYCODE_PAGE_DOWN: return 109;
+            case KeyEvent.KEYCODE_INSERT: return 110;
+            case KeyEvent.KEYCODE_COMMA: return 51;
+            case KeyEvent.KEYCODE_PERIOD: return 52;
+            case KeyEvent.KEYCODE_SLASH: return 53;
+            case KeyEvent.KEYCODE_SEMICOLON: return 39;
+            case KeyEvent.KEYCODE_APOSTROPHE: return 40;
+            case KeyEvent.KEYCODE_GRAVE: return 41;
+            case KeyEvent.KEYCODE_MINUS: return 12;
+            case KeyEvent.KEYCODE_EQUALS: return 13;
+            case KeyEvent.KEYCODE_LEFT_BRACKET: return 26;
+            case KeyEvent.KEYCODE_RIGHT_BRACKET: return 27;
+            case KeyEvent.KEYCODE_BACKSLASH: return 43;
+            case KeyEvent.KEYCODE_CTRL_LEFT: return K_CTRL;
+            case KeyEvent.KEYCODE_CTRL_RIGHT: return 97;
+            case KeyEvent.KEYCODE_SHIFT_LEFT: return K_SHIFT;
+            case KeyEvent.KEYCODE_SHIFT_RIGHT: return 54;
+            case KeyEvent.KEYCODE_ALT_LEFT: return K_ALT;
+            case KeyEvent.KEYCODE_ALT_RIGHT: return 100;
+            case KeyEvent.KEYCODE_META_LEFT: return K_SUPER;
+            case KeyEvent.KEYCODE_META_RIGHT: return 126;
+            default: return -1;
+        }
+    }
+
+    static boolean isNavKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_DEL:
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+            case KeyEvent.KEYCODE_TAB:
+            case KeyEvent.KEYCODE_ESCAPE:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_MOVE_HOME:
+            case KeyEvent.KEYCODE_MOVE_END:
+            case KeyEvent.KEYCODE_PAGE_UP:
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+            case KeyEvent.KEYCODE_INSERT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    long keys;
+
+    void keyLog(String s) {
+        keys++;
+        if (keys <= 5 || keys % 25 == 0) Log.i(TAG, "key #" + keys + " " + s);
+    }
+
+    /**
+     * Hardware key events — the Horizon OS desk keyboard (hands flat on the
+     * desk) and Bluetooth keyboards arrive here, NOT through our hidden text
+     * field, so without this they did nothing. Printable characters go out as
+     * text (respecting the headset's layout); navigation keys and chords go
+     * out as evdev key codes so Ctrl/Super combinations work on the host.
+     */
+    @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (keySink != null && keySink.hasFocus()) {
+            return super.dispatchKeyEvent(e);   // IME path handles it
+        }
+        int kc = e.getKeyCode();
+        int action = e.getAction();
+        boolean down = action == KeyEvent.ACTION_DOWN;
+        int ev = evdevFor(kc);
+        boolean chord = e.isCtrlPressed() || e.isAltPressed()
+                || e.isMetaPressed() || e.isShiftPressed();
+
+        if (ev > 0 && (isNavKey(kc) || chord)) {
+            sendKeyRaw(ev, down);
+            if (down) keyLog("evdev " + ev + " (" + kc + ") chord=" + chord);
+            return true;
+        }
+        if (down) {
+            int ch = e.getUnicodeChar();
+            if (ch != 0) {
+                keyLog("char '" + (char) ch + "'");
+                sendInput(text(String.valueOf((char) ch)));
+                return true;
+            }
+        }
+        if (ev > 0) {
+            if (down) {
+                sendKey(ev);
+                keyLog("evdev " + ev + " (" + kc + ")");
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
     Button chip(String label) {
         Button btn = new Button(this);
         btn.setText(label);
