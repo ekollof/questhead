@@ -288,11 +288,15 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     }
 
     void disconnect() {
+        cleanup();   // back button: tear down, then a clean hosts screen
+        recreate();  // (recreate() triggers onDestroy: cleanup-only, no loop)
+    }
+
+    void cleanup() {
         try { if (netThread != null) netThread.interrupt(); } catch (Exception ignored) {}
         try { if (sock != null) sock.close(); } catch (Exception ignored) {}
         try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Exception ignored) {}
         decoder = null; sock = null;
-        recreate();
     }
 
     @Override public void surfaceCreated(SurfaceHolder h) {}
@@ -301,7 +305,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     @Override protected void onDestroy() {
         try { if (discovery != null) nsd.stopServiceDiscovery(discovery); } catch (Exception ignored) {}
-        disconnect();
+        cleanup();  // no recreate() here — that path loops forever
         super.onDestroy();
     }
 }
