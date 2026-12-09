@@ -513,6 +513,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         spawn.addView(drawerAction("+1080p", v -> spawnOutput(1920, 1080)));
         spawn.addView(drawerAction("+1440p", v -> spawnOutput(2560, 1440)));
         drawer.addView(spawn);
+        drawer.addView(drawerAction("+ Fit window", v -> spawnOutputForWindow()));
         drawer.addView(drawerAction("+ New window", v -> newWindow()));
         drawer.addView(drawerAction("Hosts", v -> disconnect()));
 
@@ -643,6 +644,30 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         } catch (Exception ignored) {
         }
         closeDrawer();
+    }
+
+    /**
+     * Spawn a virtual screen whose aspect matches this window, so it fills the
+     * panel exactly with no letterboxing.
+     *
+     * The panel shape is OS-managed and cannot be set at runtime by a plain
+     * Android app (that needs Spatial SDK's panel resize), so for physical
+     * screens with an unusual aspect the choice is letterbox or crop. For
+     * virtual screens we can simply create one that fits.
+     */
+    void spawnOutputForWindow() {
+        int boxW = (surfaceBox != null && surfaceBox.getWidth() > 0)
+                ? surfaceBox.getWidth()
+                : (drawer != null && drawer.getWidth() > 0 ? drawer.getWidth() : 1280);
+        int boxH = (surfaceBox != null && surfaceBox.getHeight() > 0)
+                ? surfaceBox.getHeight() : 720;
+        double aspect = (double) boxW / (double) boxH;
+        int h = 1080;
+        int w = (int) Math.round(h * aspect);
+        w = Math.max(640, Math.min(3840, (w / 8) * 8));   // keep it encoder friendly
+        h = (h / 8) * 8;
+        Log.i(TAG, "spawn fit-window " + w + "x" + h + " from panel " + boxW + "x" + boxH);
+        spawnOutput(w, h);
     }
 
     void removeOutput(String name) {
