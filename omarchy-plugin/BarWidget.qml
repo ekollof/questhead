@@ -30,6 +30,23 @@ BarWidget {
   readonly property string helper: decodeURIComponent(
     Qt.resolvedUrl("bin/questhead-ctl").toString().replace(/^file:\/\//, ""))
 
+  // omakit's Run starts the program with a closed environment (PATH, HOME,
+  // LANG, XDG_RUNTIME_DIR). hyprctl also needs the compositor signature and
+  // the session bus, so forward just those.
+  readonly property var childEnv: {
+    var e = {}
+    var pairs = [
+      ["HYPRLAND_INSTANCE_SIGNATURE", "HYPRLAND_INSTANCE_SIGNATURE"],
+      ["WAYLAND_DISPLAY", "WAYLAND_DISPLAY"],
+      ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS"]
+    ]
+    for (var i = 0; i < pairs.length; i++) {
+      var v = Quickshell.env(pairs[i][0])
+      if (v !== undefined && v !== null && String(v) !== "") e[pairs[i][1]] = String(v)
+    }
+    return e
+  }
+
   Component.onCompleted: refresh()
 
   // Bar icon only needs a coarse view; the popup refreshes while visible.
@@ -82,6 +99,7 @@ BarWidget {
   Run {
     id: statusRun
     command: root.helper === "" ? [] : [root.helper, "status"]
+    environment: root.childEnv
     deadlineMs: 5000
     onFinished: result => root.applyStatus(result)
   }
@@ -89,6 +107,7 @@ BarWidget {
   Run {
     id: actionRun
     command: []
+    environment: root.childEnv
     deadlineMs: 30000
     onFinished: result => {
       root.applyStatus(result)

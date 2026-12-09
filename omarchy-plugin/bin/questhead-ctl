@@ -33,7 +33,6 @@ virtual_screens() {
     | jq -r '[.[] | select(.name | startswith("HEADLESS")) | .name] | join(",")' 2>/dev/null \
     || printf ''
 }
-
 status() {
   local active enabled output fps bitrate codec encoder screens clients mode
   active=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
@@ -44,8 +43,11 @@ status() {
   codec=$(read_env QH_CODEC auto)
   encoder=$(read_env QH_ENCODER auto)
   screens=$(virtual_screens)
+  # `first(...) // ""` rather than `| head -1`: closing the pipe early makes
+  # jq die of SIGPIPE, and with `pipefail` that aborts the whole script.
   mode=$(hyprctl monitors -j 2>/dev/null \
-    | jq -r --arg o "$output" '.[] | select(.name == $o) | "\(.width)x\(.height)"' 2>/dev/null | head -1)
+    | jq -r --arg o "$output" 'first(.[] | select(.name == $o) | "\(.width)x\(.height)") // ""' 2>/dev/null \
+    || true)
   clients=$(ss -tnH state established 2>/dev/null | awk '$4 ~ /:7710$/ {n++} END {print n+0}')
 
   jq -nc \
