@@ -2,6 +2,8 @@ package org.questhead;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.net.nsd.NsdManager;
@@ -92,8 +94,53 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     MediaCodec decoder;
     int viewW = 2560, viewH = 1440;
 
-    /** One live connection. Only the owning thread touches these. */
-    static final class Session {
+    /**
+     * Pointer feedback drawn on the headset itself.
+     *
+     * The host cursor only moves when a frame arrives, and frames lag by
+     * encode+network+decode (plus a possible keyframe wait), so the cursor
+     * appeared to jump between taps. This ring follows the finger at panel
+     * refresh rate and is independent of the stream.
+     */
+    static class PointerOverlay extends View {
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float px = -1, py = -1;
+        private boolean active;
+
+        PointerOverlay(Context c) {
+            super(c);
+            ring.setStyle(Paint.Style.STROKE);
+            ring.setStrokeWidth(5f);
+            ring.setColor(0xFF29E3FF);
+            dot.setStyle(Paint.Style.FILL);
+            dot.setColor(0xFF29E3FF);
+        }
+
+        void at(float nx, float ny) {
+            px = nx * getWidth();
+            py = ny * getHeight();
+            active = true;
+            invalidate();
+        }
+
+        void hide() {
+            active = false;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            if (!active || px < 0) return;
+            c.drawCircle(px, py, 16f, ring);
+            c.drawCircle(px, py, 4f, dot);
+        }
+    }
+
+    PointerOverlay pointer;
+    final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    final Runnable hidePointer = () -> { if (pointer != null) pointer.hide(); };
+
+    /** One live connection. Only the owning thread touches these. */    static final class Session {
         final Socket sock;
         final DataOutputStream out;
         Session(Socket s, DataOutputStream o) { sock = s; out = o; }
@@ -153,6 +200,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         stripLp.gravity = Gravity.BOTTOM;
         root.addView(content, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        pointer = new PointerOverlay(this);
+        pointer.setClickable(false);
+        pointer.setFocusable(false);
+        root.addView(pointer, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(keyStrip, stripLp);
 
@@ -225,9 +277,15 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                             + " session=" + (session != null));
                 }
             }
+            // Local cursor: instant feedback regardless of stream latency.
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                ui.removeCallbacks(hidePointer);
+                pointer.at(x, y);
                 sendInput(move(x, y));
             } else if (action == MotionEvent.ACTION_UP) {
+                // Linger briefly so taps still give visual feedback.
+                ui.removeCallbacks(hidePointer);
+                ui.postDelayed(hidePointer, 400);
                 sendInput(move(x, y));
                 sendInput(btn(1, true));
                 sendInput(btn(1, false));
