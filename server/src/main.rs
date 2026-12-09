@@ -711,6 +711,26 @@ fn map_point(g: Option<Geometry>, nx: f64, ny: f64) -> (i64, i64) {
     }
 }
 
+/// Run one ydotool command and wait for it.
+///
+/// Sequential on purpose: input_loop awaits this, so key down/up pairs,
+/// held modifiers and fast typing reach uinput in the order the client sent
+/// them. Firing these as detached tasks reordered them and broke drags,
+/// chords and typing.
+async fn ydotool(args: &[String]) {
+    match Command::new("ydotool")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+    {
+        Ok(st) if !st.success() => log(format!("ydotool {} exited {}", args.join(" "), st)),
+        Err(e) => log(format!("ydotool {} failed: {e}", args.join(" "))),
+        _ => {}
+    }
+}
+
 async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
     if !have_ydotool {
         log(format!(
@@ -720,16 +740,6 @@ async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
         return;
     }
     let kind = ev.get("t").and_then(|v| v.as_str()).unwrap_or("");
-    let run = |args: Vec<String>| {
-        tokio::spawn(async move {
-            let _ = Command::new("ydotool")
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        });
-    };
     match kind {
         "move" => {
             let (x, y) = map_point(
@@ -737,14 +747,15 @@ async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
                 ev.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 ev.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
             );
-            run(vec![
+            ydotool(&[
                 "mousemove".into(),
                 "--absolute".into(),
                 "-x".into(),
                 x.to_string(),
                 "-y".into(),
                 y.to_string(),
-            ]);
+            ])
+            .await;
         }
         "button" => {
             // Real press/release (not `click`) so drags work.
@@ -754,29 +765,29 @@ async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
                 _ => 0x110,
             };
             let down = ev.get("down").and_then(|v| v.as_bool()).unwrap_or(true);
-            run(vec!["key".into(), format!("{code}:{}", if down { 1 } else { 0 })]);
+            ydotool(&["key".into(), format!("{code}:{}", if down { 1 } else { 0 })]).await;
         }
         "scroll" => {
             let dy = ev.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let steps = ((dy.abs() / 40.0).ceil() as u32).clamp(1, 10);
             let code = if dy > 0.0 { "4" } else { "5" };
             for _ in 0..steps {
-                run(vec!["click".into(), code.into()]);
+                ydotool(&["click".into(), code.into()]).await;
             }
         }
         "key" => {
             let code = ev.get("code").and_then(|v| v.as_u64()).unwrap_or(0);
             let down = ev.get("down").and_then(|v| v.as_bool()).unwrap_or(true);
-            run(vec![
-                "key".into(),
-                format!("{code}:{}", if down { 1 } else { 0 }),
-            ]);
+            ydotool(&["key".into(), format!("{code}:{}", if down { 1 } else { 0 })]).await;
         }
-        "text" => run(vec![
-            "type".into(),
-            "--".into(),
-            ev.get("s").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        ]),
+        "text" => {
+            ydotool(&[
+                "type".into(),
+                "--".into(),
+                ev.get("s").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ])
+            .await
+        }
         _ => {}
     }
 }

@@ -8,13 +8,22 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
-import android.util.Log;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -23,17 +32,28 @@ import org.json.JSONObject;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * QuestHead — sideloadable panel client. No dependencies, no account.
  *
- * Screen 1: NsdManager browse for _questhead._tcp → list hosts.
- * Screen 2: TCP hello → config → MediaCodec HW decode to SurfaceView.
- * Touch drag = move, tap = left click, two-finger = scroll (v1).
+ * Host list (NsdManager) -> one TCP connection -> MediaCodec to a SurfaceView.
+ *
+ * Networking is single-flight: sharing `sock`/`out` fields between concurrent
+ * connect threads (duplicate mDNS records) sent hellos down the wrong socket.
+ *
+ * Input: touch drives the pointer; a hidden EditText summons the Horizon OS
+ * keyboard so the desktop is usable in a fully immersive (non-passthrough)
+ * session where the physical keyboard is invisible. A modifier strip provides
+ * Ctrl/Alt/Super/Shift and the navigation keys a desktop actually needs.
  */
 public class QuestHeadActivity extends Activity implements SurfaceHolder.Callback {
     static final String SERVICE = "_questhead._tcp";
@@ -41,71 +61,159 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     static final int T_HELLO = 0x10, T_CONFIG = 0x01, T_VIDEO = 0x02,
             T_INPUT = 0x11, T_REFUSE = 0x18, T_ERROR = 0x04;
 
+    // Linux evdev codes (the server forwards them to ydotool verbatim).
+    static final int K_ESC = 1, K_TAB = 15, K_ENTER = 28, K_BACKSPACE = 14;
+    static final int K_LEFT = 105, K_UP = 103, K_DOWN = 108, K_RIGHT = 106;
+    static final int K_CTRL = 29, K_ALT = 56, K_SHIFT = 42, K_SUPER = 125;
+
     NsdManager nsd;
     NsdManager.DiscoveryListener discovery;
     final List<NsdServiceInfo> found = new ArrayList<>();
+    final Set<String> foundNames = new LinkedHashSet<>();
     ArrayAdapter<String> adapter;
     TextView status;
     SurfaceView surface;
-    volatile Socket sock;
-    volatile DataOutputStream out;
-    MediaCodec decoder;
+    Button back;
+    ListView list;
+    LinearLayout keyStrip;
+    EditText keySink;
+    final Set<Integer> heldMods = new LinkedHashSet<>();
+    String lastTyped = "";
+    boolean suppressText;
+
+    volatile Session session;
+    volatile boolean connecting;
     Thread netThread;
+    MediaCodec decoder;
     int viewW = 2560, viewH = 1440;
+
+    /** One live connection. Only the owning thread touches these. */
+    static final class Session {
+        final Socket sock;
+        final DataOutputStream out;
+        Session(Socket s, DataOutputStream o) { sock = s; out = o; }
+        void close() {
+            try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+        }
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+
+        FrameLayout root = new FrameLayout(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+
         status = new TextView(this);
         status.setText("QuestHead — browsing " + SERVICE + "…");
-        status.setPadding(24, 24, 24, 24);
-        ListView list = new ListView(this);
+        status.setPadding(24, 16, 24, 16);
+        list = new ListView(this);
         adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, new ArrayList<>());
         list.setAdapter(adapter);
         surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
         surface.setVisibility(View.GONE);
-        Button back = new Button(this);
+        back = new Button(this);
         back.setText("← hosts");
         back.setVisibility(View.GONE);
         back.setOnClickListener(v -> disconnect());
-        root.addView(status);
-        root.addView(list);
-        root.addView(back);
-        root.addView(surface, new LinearLayout.LayoutParams(
+        content.addView(status);
+        content.addView(list);
+        content.addView(back);
+        content.addView(surface, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ---- keyboard / shortcut strip (only while streaming) ----
+        keyStrip = new LinearLayout(this);
+        keyStrip.setOrientation(LinearLayout.HORIZONTAL);
+        keyStrip.setGravity(Gravity.CENTER);
+        keyStrip.setVisibility(View.GONE);
+        keyStrip.setBackgroundColor(0x99000000);
+
+        addKey(keyStrip, "⌨", v -> showKeyboard(true));
+        addKey(keyStrip, "⌨✕", v -> showKeyboard(false));
+        addKey(keyStrip, "Esc", v -> { sendKey(K_ESC); });
+        addKey(keyStrip, "Tab", v -> { sendKey(K_TAB); });
+        addKey(keyStrip, "⏎", v -> { sendKey(K_ENTER); });
+        addKey(keyStrip, "←", v -> { sendKey(K_LEFT); });
+        addKey(keyStrip, "↑", v -> { sendKey(K_UP); });
+        addKey(keyStrip, "↓", v -> { sendKey(K_DOWN); });
+        addKey(keyStrip, "→", v -> { sendKey(K_RIGHT); });
+        addModifier(keyStrip, "Ctrl", K_CTRL);
+        addModifier(keyStrip, "Alt", K_ALT);
+        addModifier(keyStrip, "Super", K_SUPER);
+        addModifier(keyStrip, "Shift", K_SHIFT);
+
+        FrameLayout.LayoutParams stripLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        stripLp.gravity = Gravity.BOTTOM;
+        root.addView(content, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(keyStrip, stripLp);
+
+        // Invisible text sink: gaining focus makes Horizon OS show its own
+        // keyboard (layout, voice, dictation all handled by the platform).
+        keySink = new EditText(this);
+        keySink.setSingleLine(true);
+        keySink.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        keySink.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        keySink.setAlpha(0f);
+        root.addView(keySink, new FrameLayout.LayoutParams(1, 1));
+        keySink.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable e) {
+                if (suppressText) return;
+                String now = e.toString();
+                sendTextDiff(lastTyped, now);
+                lastTyped = now;
+                if (now.length() > 32) resetSink();
+            }
+        });
+        keySink.setOnEditorActionListener((v, actionId, ev) -> {
+            sendKey(K_ENTER);
+            resetSink();
+            return true;
+        });
+
         setContentView(root);
+
         list.setOnItemClickListener((p, v, i, id) -> {
             NsdServiceInfo s = found.get(i);
+            Log.i(TAG, "tapped " + s.getServiceName() + ", resolving");
             nsd.resolveService(s, new NsdManager.ResolveListener() {
-                @Override public void onResolveFailed(NsdServiceInfo s, int e) {
+                @Override public void onResolveFailed(NsdServiceInfo info, int e) {
+                    Log.w(TAG, "resolve failed code=" + e);
                     runOnUiThread(() -> status.setText("resolve failed: " + e));
                 }
-                @Override public void onServiceResolved(NsdServiceInfo s) {
-                    // One hostname → many addresses (IPv6 globals, ULA,
-                    // link-local, VPNs). Try them all, IPv4 first: the server
-                    // listens dual-stack but not every address is routable
-                    // from the headset (2026-12-09 lesson: IPv6-first =
-                    // "connection refused").
-                    java.util.List<java.net.InetAddress> addrs = new java.util.ArrayList<>();
+                @Override public void onServiceResolved(NsdServiceInfo info) {
+                    List<InetAddress> addrs = new ArrayList<>();
                     try {
                         if (android.os.Build.VERSION.SDK_INT >= 34) {
-                            addrs.addAll(s.getHostAddresses());
+                            addrs.addAll(info.getHostAddresses());
                         }
-                    } catch (Exception ignored) {}
-                    if (s.getHost() != null && !addrs.contains(s.getHost())) addrs.add(s.getHost());
-                    addrs.sort((a, b) -> Boolean.compare(a instanceof java.net.Inet6Address,
-                            b instanceof java.net.Inet6Address));
-                    connectAddrs(addrs, s.getPort(), list, back);
+                    } catch (Exception e) {
+                        Log.w(TAG, "getHostAddresses failed", e);
+                    }
+                    if (info.getHost() != null && !addrs.contains(info.getHost())) {
+                        addrs.add(info.getHost());
+                    }
+                    addrs.sort((a, b) -> Boolean.compare(
+                            !(a instanceof Inet4Address), !(b instanceof Inet4Address)));
+                    Log.i(TAG, "resolved " + info.getServiceName() + " -> " + addrs
+                            + " port=" + info.getPort());
+                    connect(addrs, info.getPort());
                 }
             });
         });
+
         surface.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             float x = e.getX() / Math.max(1, v.getWidth());
             float y = e.getY() / Math.max(1, v.getHeight());
-            if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_DOWN) {
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
                 sendInput(move(x, y));
             } else if (action == MotionEvent.ACTION_UP) {
                 sendInput(move(x, y));
@@ -114,189 +222,364 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             }
             return true;
         });
-        startDiscovery(list);
+
+        startDiscovery();
     }
 
-    void startDiscovery(ListView list) {
+    // ---- keyboard -----------------------------------------------------------
+
+    Button chip(String label) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextSize(12f);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(0);
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(0);
+        btn.setPadding(18, 6, 18, 6);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(2, 4, 2, 4);
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
+    void addKey(LinearLayout strip, String label, View.OnClickListener cb) {
+        Button btn = chip(label);
+        btn.setOnClickListener(cb);
+        strip.addView(btn);
+    }
+
+    void addModifier(LinearLayout strip, String label, int code) {
+        Button btn = chip(label);
+        btn.setAlpha(0.45f);
+        btn.setOnClickListener(v -> {
+            if (!heldMods.remove(code)) heldMods.add(code);
+            btn.setAlpha(heldMods.contains(code) ? 1f : 0.45f);
+        });
+        strip.addView(btn);
+    }
+
+    void showKeyboard(boolean show) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (show) {
+            keySink.requestFocus();
+            imm.showSoftInput(keySink, InputMethodManager.SHOW_IMPLICIT);
+            Log.i(TAG, "keyboard requested");
+        } else {
+            imm.hideSoftInputFromWindow(keySink.getWindowToken(), 0);
+            resetSink();
+        }
+    }
+
+    void resetSink() {
+        suppressText = true;
+        keySink.setText("");
+        suppressText = false;
+        lastTyped = "";
+    }
+
+    /** Diff old -> new and replay it: deletions first, then inserted text. */
+    void sendTextDiff(String before, String after) {
+        if (before.equals(after)) return;
+        int p = 0;
+        int max = Math.min(before.length(), after.length());
+        while (p < max && before.charAt(p) == after.charAt(p)) p++;
+        int s = 0;
+        while (s < max - p
+                && before.charAt(before.length() - 1 - s) == after.charAt(after.length() - 1 - s)) {
+            s++;
+        }
+        int removed = before.length() - p - s;
+        String added = after.substring(p, after.length() - s);
+        for (int i = 0; i < removed; i++) sendKey(K_BACKSPACE);
+        if (!added.isEmpty()) sendWithMods(() -> sendInput(text(added)));
+    }
+
+    void sendKey(int code) {
+        sendWithMods(() -> {
+            try {
+                sendInput(new JSONObject().put("t", "key").put("code", code).put("down", true));
+                sendInput(new JSONObject().put("t", "key").put("code", code).put("down", false));
+            } catch (Exception ignored) {}
+        });
+    }
+
+    /** Hold active modifiers across one action, then release them. */
+    void sendWithMods(Runnable action) {
+        List<Integer> mods = new ArrayList<>(heldMods);
+        for (int m : mods) sendKeyRaw(m, true);
+        try {
+            action.run();
+        } finally {
+            for (int m : mods) sendKeyRaw(m, false);
+        }
+    }
+
+    void sendKeyRaw(int code, boolean down) {
+        try {
+            sendInput(new JSONObject().put("t", "key").put("code", code).put("down", down));
+        } catch (Exception ignored) {}
+    }
+
+    // ---- discovery / connection ---------------------------------------------
+
+    void startDiscovery() {
         nsd = (NsdManager) getSystemService(Context.NSD_SERVICE);
         discovery = new NsdManager.DiscoveryListener() {
-            @Override public void onStartDiscoveryFailed(String s, int e) {}
+            @Override public void onStartDiscoveryFailed(String s, int e) {
+                Log.w(TAG, "discovery start failed " + e);
+            }
             @Override public void onStopDiscoveryFailed(String s, int e) {}
-            @Override public void onDiscoveryStarted(String s) {}
-            @Override public void onDiscoveryStopped(String s) {}
+            @Override public void onDiscoveryStarted(String s) { Log.i(TAG, "discovery started"); }
+            @Override public void onDiscoveryStopped(String s) { Log.i(TAG, "discovery stopped"); }
             @Override public void onServiceFound(NsdServiceInfo s) {
+                Log.i(TAG, "found " + s.getServiceName());
                 runOnUiThread(() -> {
+                    // avahi publishes per interface, so the same host arrives
+                    // several times; dedupe or we get parallel connects.
+                    if (!foundNames.add(s.getServiceName())) return;
                     found.add(s);
                     adapter.add(s.getServiceName());
                     status.setText("found " + found.size() + " host(s) — tap to connect");
                 });
             }
-            @Override public void onServiceLost(NsdServiceInfo s) {}
+            @Override public void onServiceLost(NsdServiceInfo s) {
+                Log.i(TAG, "lost " + s.getServiceName());
+            }
         };
         nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, discovery);
     }
 
-    void connectAddrs(java.util.List<java.net.InetAddress> addrs, int port, ListView list, Button back) {
+    void connect(List<InetAddress> addrs, int port) {
+        if (connecting) {
+            Log.w(TAG, "already connecting, ignoring");
+            return;
+        }
+        connecting = true;
         runOnUiThread(() -> {
-            status.setText("connecting " + addrs + " :" + port + "…");
+            status.setText("connecting…");
             list.setVisibility(View.GONE);
         });
         netThread = new Thread(() -> {
             Socket connected = null;
+            String connectedVia = null;
             Exception lastErr = null;
-            for (java.net.InetAddress a : addrs) {
+            for (InetAddress a : addrs) {
+                Socket s = new Socket();
                 try {
-                    Socket s = new Socket();
-                    s.connect(new java.net.InetSocketAddress(a, port), 3000);
+                    s.connect(new InetSocketAddress(a, port), 3000);
+                    s.setTcpNoDelay(true);
                     connected = s;
-                    final String ok = "connected via " + a.getHostAddress();
-                    runOnUiThread(() -> status.setText(ok + " — handshaking…"));
+                    connectedVia = a.getHostAddress();
+                    Log.i(TAG, "tcp connected via " + connectedVia);
                     break;
                 } catch (Exception e) {
+                    Log.w(TAG, "connect " + a.getHostAddress() + " failed: " + e);
+                    try { s.close(); } catch (Exception ignored) {}
                     lastErr = e;
                 }
             }
             if (connected == null) {
-                final String m = "connection refused on all " + addrs.size()
-                        + " address(es): " + lastErr;
+                final String m = "no route to host (tried " + addrs.size() + "): " + lastErr;
+                Log.w(TAG, m);
                 runOnUiThread(() -> {
                     status.setText(m);
                     list.setVisibility(View.VISIBLE);
                 });
+                connecting = false;
                 return;
             }
-            try {
-                sock = connected;
-                DataInputStream in = new DataInputStream(sock.getInputStream());
-                out = new DataOutputStream(sock.getOutputStream());
-                JSONObject hello = new JSONObject();
-                hello.put("proto", 1);
-                hello.put("width", viewW);
-                hello.put("height", viewH);
-                hello.put("panel", android.os.Build.MODEL);
-                hello.put("codecs", new org.json.JSONArray("[\"hevc\",\"h264\"]"));
-                send(T_HELLO, hello.toString().getBytes());
-                // expect config
-                int t = in.readUnsignedByte();
-                int n = Integer.reverseBytes(in.readInt());
-                byte[] body = new byte[n];
-                in.readFully(body);
-                if (t != T_CONFIG) throw new RuntimeException("expected config, got " + t);
-                JSONObject cfg = new JSONObject(new String(body));
-                String codec = cfg.getString("codec");
-                viewW = cfg.optInt("width", viewW);
-                viewH = cfg.optInt("height", viewH);
-                runOnUiThread(() -> {
-                    status.setText(cfg.toString());
-                    surface.setVisibility(View.VISIBLE);
-                    back.setVisibility(View.VISIBLE);
-                });
-                // The Surface must exist before MediaCodec.configure, else
-                // output renders nowhere (black screen, no error). It was
-                // GONE until just now, so wait for the holder callback.
-                long t0 = SystemClock.uptimeMillis();
-                while (!surface.getHolder().getSurface().isValid()
-                        && SystemClock.uptimeMillis() - t0 < 5000) {
-                    try { Thread.sleep(100); } catch (InterruptedException ie) { return; }
-                }
-                Log.i(TAG, "surface valid=" + surface.getHolder().getSurface().isValid());
-                startDecoder(codec);
-                // video loop
-                byte[] hdr = new byte[13]; // pts u64 + flags u8 + we read type/len separately
-                while (!Thread.interrupted()) {
-                    int type = in.readUnsignedByte();
-                    int len = Integer.reverseBytes(in.readInt());
-                    byte[] p = new byte[len];
-                    in.readFully(p);
-                    if (type == T_VIDEO) {
-                        long pts = 0;
-                        for (int i = 7; i >= 0; i--) pts = (pts << 8) | (p[i] & 0xff);
-                        int flags = p[8] & 0xff;
-                        feedDecoder(p, 9, len - 9, pts, flags);
-                    } else if (type == T_ERROR) {
-                        throw new RuntimeException(new String(p));
-                    }
-                }
-            } catch (Exception e) {
-                final String m = "disconnected: " + e.getMessage();
-                runOnUiThread(() -> { status.setText(m); });
-            }
-        });
+            final String via = connectedVia;
+            runOnUiThread(() -> status.setText("connected via " + via + " — handshaking…"));
+            run(connected, via);
+        }, "questhead-connect");
         netThread.start();
     }
 
+    void run(Socket sock, String via) {
+        Session s = null;
+        try {
+            DataInputStream in = new DataInputStream(sock.getInputStream());
+            DataOutputStream out = new DataOutputStream(sock.getOutputStream());
+            s = new Session(sock, out);
+            session = s;
+
+            JSONObject hello = new JSONObject();
+            hello.put("proto", 1);
+            hello.put("width", viewW);
+            hello.put("height", viewH);
+            hello.put("panel", android.os.Build.MODEL);
+            hello.put("codecs", new org.json.JSONArray("[\"hevc\",\"h264\"]"));
+            byte[] helloBytes = hello.toString().getBytes("UTF-8");
+            Log.i(TAG, "sending hello (" + helloBytes.length + " bytes): " + hello);
+            sendNow(out, T_HELLO, helloBytes);
+
+            sock.setSoTimeout(10000);
+            int t = in.readUnsignedByte();
+            int n = Integer.reverseBytes(in.readInt());
+            Log.i(TAG, "config header type=" + t + " len=" + n);
+            if (n < 0 || n > (1 << 20)) throw new RuntimeException("bad config length " + n);
+            byte[] body = new byte[n];
+            in.readFully(body);
+            if (t != T_CONFIG) throw new RuntimeException("expected config, got " + t);
+            JSONObject cfg = new JSONObject(new String(body, "UTF-8"));
+            String codec = cfg.getString("codec");
+            viewW = cfg.optInt("width", viewW);
+            viewH = cfg.optInt("height", viewH);
+            Log.i(TAG, "config " + cfg + " via " + via);
+
+            final JSONObject fcfg = cfg;
+            runOnUiThread(() -> {
+                status.setText(fcfg.toString());
+                surface.setVisibility(View.VISIBLE);
+                back.setVisibility(View.VISIBLE);
+                keyStrip.setVisibility(View.VISIBLE);
+            });
+
+            // MediaCodec must be configured with a live Surface or it renders
+            // nowhere (black panel, no error).
+            long t0 = SystemClock.uptimeMillis();
+            while (!surface.getHolder().getSurface().isValid()
+                    && SystemClock.uptimeMillis() - t0 < 5000) {
+                Thread.sleep(50);
+            }
+            Log.i(TAG, "surface valid=" + surface.getHolder().getSurface().isValid());
+            startDecoder(codec);
+
+            sock.setSoTimeout(0);
+            long frames = 0, decoded = 0;
+            while (!Thread.currentThread().isInterrupted()) {
+                int type = in.readUnsignedByte();
+                int len = Integer.reverseBytes(in.readInt());
+                if (len < 0 || len > 32 * 1024 * 1024) {
+                    throw new RuntimeException("bad frame len " + len);
+                }
+                byte[] p = new byte[len];
+                in.readFully(p);
+                if (type == T_VIDEO) {
+                    long pts = 0;
+                    for (int i = 7; i >= 0; i--) pts = (pts << 8) | (p[i] & 0xff);
+                    int flags = p[8] & 0xff;
+                    frames++;
+                    if (feedDecoder(p, 9, len - 9, pts, flags)) decoded++;
+                    if ((frames % 60) == 0) {
+                        final String st = "in=" + frames + " out=" + decoded;
+                        Log.i(TAG, st);
+                        runOnUiThread(() -> status.setText(st));
+                    }
+                } else if (type == T_ERROR) {
+                    throw new RuntimeException("server: " + new String(p, "UTF-8"));
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "session failed", e);
+            final String m = "disconnected: " + e;
+            runOnUiThread(() -> status.setText(m));
+        } finally {
+            if (session == s) session = null;
+            if (s != null) s.close();
+            try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Exception ignored) {}
+            decoder = null;
+            connecting = false;
+        }
+    }
+
     void startDecoder(String codec) throws Exception {
-        String mime = codec.equals("hevc") ? "video/hevc" : "video/avc";
-        // Server sends raw Annex-B (start codes 00 00 00 01, SPS/PPS in-band
-        // before every keyframe) — exactly what MediaCodec HW decoders eat.
+        String mime = "hevc".equals(codec) ? "video/hevc" : "video/avc";
+        // Server sends raw Annex-B, one access unit per message, SPS/PPS
+        // in-band before each keyframe — what MediaCodec wants.
         decoder = MediaCodec.createDecoderByType(mime);
         MediaFormat fmt = MediaFormat.createVideoFormat(mime, viewW, viewH);
         decoder.configure(fmt, surface.getHolder().getSurface(), null, 0);
         decoder.start();
+        Log.i(TAG, "decoder started " + mime + " " + viewW + "x" + viewH);
     }
 
-    int framesIn = 0, framesOut = 0;
-
-    void feedDecoder(byte[] data, int off, int len, long pts, int flags) {
+    /** @return true when the access unit was handed to the decoder. */
+    boolean feedDecoder(byte[] data, int off, int len, long pts, int flags) {
         try {
-            int idx = decoder.dequeueInputBuffer(10000);
-            if (idx >= 0) {
-                ByteBuffer bb = decoder.getInputBuffer(idx);
-                bb.clear();
-                int n = Math.min(len, bb.remaining());
-                bb.put(data, off, n);
-                decoder.queueInputBuffer(idx, 0, n,
-                        pts, (flags & 1) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
-                framesIn++;
+            int idx = -1;
+            long deadline = SystemClock.uptimeMillis() + 200;
+            do {
+                idx = decoder.dequeueInputBuffer(5000);
+            } while (idx < 0 && SystemClock.uptimeMillis() < deadline);
+            if (idx < 0) {
+                // Never silently drop: that is a guaranteed reference loss.
+                Log.w(TAG, "no input buffer within 200ms, dropping access unit");
+                return false;
             }
+            ByteBuffer bb = decoder.getInputBuffer(idx);
+            bb.clear();
+            int n = Math.min(len, bb.remaining());
+            bb.put(data, off, n);
+            decoder.queueInputBuffer(idx, 0, n, pts,
+                    (flags & 1) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            int o = decoder.dequeueOutputBuffer(info, 0);
-            while (o >= 0) {
+            int o;
+            while ((o = decoder.dequeueOutputBuffer(info, 0)) >= 0) {
                 decoder.releaseOutputBuffer(o, true);
-                framesOut++;
-                o = decoder.dequeueOutputBuffer(info, 0);
             }
-            if ((framesIn & 63) == 0) {
-                final String s = "in=" + framesIn + " out=" + framesOut;
-                Log.i(TAG, s);
-                runOnUiThread(() -> status.setText(s));
-            }
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "feedDecoder failed", e);
+            return false;
         }
     }
 
-    void send(int type, byte[] p) {
-        try {
-            DataOutputStream o = out;
-            if (o == null) return;
-            o.writeByte(type);
-            o.writeInt(Integer.reverseBytes(p.length));
-            o.write(p);
-            o.flush();
-        } catch (Exception ignored) {}
+    static void sendNow(DataOutputStream out, int type, byte[] p) throws Exception {
+        out.writeByte(type);
+        out.writeInt(Integer.reverseBytes(p.length));
+        out.write(p);
+        out.flush();
     }
 
-    void sendInput(JSONObject o) { send(T_INPUT, o.toString().getBytes()); }
+    void send(int type, byte[] p) {
+        Session s = session;
+        if (s == null) return;
+        try {
+            synchronized (s) {
+                sendNow(s.out, type, p);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "input send failed: " + e);
+        }
+    }
+
+    void sendInput(JSONObject o) {
+        try { send(T_INPUT, o.toString().getBytes("UTF-8")); } catch (Exception ignored) {}
+    }
+
     JSONObject move(float x, float y) {
         try { return new JSONObject().put("t", "move").put("x", x).put("y", y); }
         catch (Exception e) { return new JSONObject(); }
     }
+
     JSONObject btn(int b, boolean down) {
         try { return new JSONObject().put("t", "button").put("b", b).put("down", down); }
         catch (Exception e) { return new JSONObject(); }
     }
 
+    JSONObject text(String s) {
+        try { return new JSONObject().put("t", "text").put("s", s); }
+        catch (Exception e) { return new JSONObject(); }
+    }
+
     void disconnect() {
-        cleanup();   // back button: tear down, then a clean hosts screen
-        recreate();  // (recreate() triggers onDestroy: cleanup-only, no loop)
+        cleanup();
+        recreate();
     }
 
     void cleanup() {
-        try { if (netThread != null) netThread.interrupt(); } catch (Exception ignored) {}
-        try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+        if (netThread != null) netThread.interrupt();
+        Session s = session;
+        session = null;
+        if (s != null) s.close();
         try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Exception ignored) {}
-        decoder = null; sock = null;
+        decoder = null;
+        connecting = false;
     }
 
     @Override public void surfaceCreated(SurfaceHolder h) {}
@@ -305,7 +588,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     @Override protected void onDestroy() {
         try { if (discovery != null) nsd.stopServiceDiscovery(discovery); } catch (Exception ignored) {}
-        cleanup();  // no recreate() here — that path loops forever
+        cleanup();
         super.onDestroy();
     }
 }
