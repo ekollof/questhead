@@ -731,7 +731,67 @@ async fn ydotool(args: &[String]) {
     }
 }
 
-async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
+/// Absolute pointer space of this machine's ydotool, measured once per session.
+///
+/// `ydotool mousemove --absolute` does NOT take logical pixels: on this host
+/// 100 lands at 200 and values clamp at the desktop edge, and relative moves
+/// are run through libinput acceleration (a -100 delta moved -183). So we
+/// probe two points and invert the linear mapping instead of assuming a scale.
+struct Cal {
+    ax: f64,
+    bx: f64,
+    ay: f64,
+    by: f64,
+}
+
+async fn cursor_pos() -> Option<(i64, i64)> {
+    let out = Command::new("hyprctl").arg("cursorpos").output().await.ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut it = s.split(',');
+    let x: i64 = it.next()?.trim().parse().ok()?;
+    let y: i64 = it.next()?.trim().parse().ok()?;
+    Some((x, y))
+}
+
+async fn ydotool_abs(x: i64, y: i64) {
+    ydotool(&[
+        "mousemove".into(),
+        "--absolute".into(),
+        "-x".into(),
+        x.to_string(),
+        "-y".into(),
+        y.to_string(),
+    ])
+    .await;
+}
+
+async fn calibrate_pointer() -> Option<Cal> {
+    // Avoid (0,0)/(max) — corners can trigger hot corners or edge gestures.
+    ydotool_abs(100, 100).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let lo = cursor_pos().await?;
+    ydotool_abs(900, 900).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let hi = cursor_pos().await?;
+    let ax = (hi.0 - lo.0) as f64 / 800.0;
+    let ay = (hi.1 - lo.1) as f64 / 800.0;
+    if ax.abs() < 0.05 || ay.abs() < 0.05 {
+        log(format!("pointer calibration failed: lo={lo:?} hi={hi:?}"));
+        return None;
+    }
+    log(format!(
+        "pointer calibration: {:.3}x{:.3} (probe {lo:?} -> {hi:?})",
+        ax, ay
+    ));
+    Some(Cal { ax, bx: lo.0 as f64 - ax * 100.0, ay, by: lo.1 as f64 - ay * 100.0 })
+}
+
+async fn inject(
+    ev: &Value,
+    geom: Option<Geometry>,
+    have_ydotool: bool,
+    cal: &mut Option<Cal>,
+) {
     if !have_ydotool {
         log(format!(
             "input {} (ydotool missing — not injected)",
@@ -742,20 +802,22 @@ async fn inject(ev: &Value, geom: Option<Geometry>, have_ydotool: bool) {
     let kind = ev.get("t").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
         "move" => {
-            let (x, y) = map_point(
+            let (tx, ty) = map_point(
                 geom,
                 ev.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 ev.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
             );
-            ydotool(&[
-                "mousemove".into(),
-                "--absolute".into(),
-                "-x".into(),
-                x.to_string(),
-                "-y".into(),
-                y.to_string(),
-            ])
-            .await;
+            if cal.is_none() {
+                *cal = calibrate_pointer().await;
+            }
+            match cal {
+                Some(c) => {
+                    let sx = ((tx as f64 - c.bx) / c.ax).round() as i64;
+                    let sy = ((ty as f64 - c.by) / c.ay).round() as i64;
+                    ydotool_abs(sx, sy).await;
+                }
+                None => log(format!("move to {tx},{ty} dropped: no pointer calibration")),
+            }
         }
         "button" => {
             // Real press/release (not `click`) so drags work.
@@ -798,6 +860,8 @@ async fn input_loop(
     closed: Arc<AtomicBool>,
 ) {
     let have_ydotool = have("ydotool");
+    let mut cal: Option<Cal> = None;
+    let mut n: u64 = 0;
     loop {
         let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(3600)).await else {
             closed.store(true, Ordering::SeqCst);
@@ -812,7 +876,15 @@ async fn input_loop(
             continue;
         }
         match serde_json::from_slice::<Value>(&payload) {
-            Ok(v) => inject(&v, geom, have_ydotool).await,
+            Ok(v) => {
+                n += 1;
+                // Visible proof that input arrives; silence here means the
+                // problem is on the client side, not in injection.
+                if n <= 5 || n % 25 == 0 {
+                    log(format!("input #{n}: {v}"));
+                }
+                inject(&v, geom, have_ydotool, &mut cal).await
+            }
             Err(e) => log(format!("bad input json: {e}")),
         }
     }

@@ -80,6 +80,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     final Set<Integer> heldMods = new LinkedHashSet<>();
     String lastTyped = "";
     boolean suppressText;
+    long touches;
 
     volatile Session session;
     volatile boolean connecting;
@@ -217,6 +218,13 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
             int action = e.getActionMasked();
             float x = e.getX() / Math.max(1, v.getWidth());
             float y = e.getY() / Math.max(1, v.getHeight());
+            if (action == MotionEvent.ACTION_DOWN) {
+                touches++;
+                if (touches <= 3 || touches % 30 == 0) {
+                    Log.i(TAG, "touch #" + touches + " at " + x + "," + y
+                            + " session=" + (session != null));
+                }
+            }
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
                 sendInput(move(x, y));
             } else if (action == MotionEvent.ACTION_UP) {
@@ -251,7 +259,10 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     void addKey(LinearLayout strip, String label, View.OnClickListener cb) {
         Button btn = chip(label);
-        btn.setOnClickListener(cb);
+        btn.setOnClickListener(v -> {
+            Log.i(TAG, "chip " + label);
+            cb.onClick(v);
+        });
         strip.addView(btn);
     }
 
@@ -261,6 +272,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         btn.setOnClickListener(v -> {
             if (!heldMods.remove(code)) heldMods.add(code);
             btn.setAlpha(heldMods.contains(code) ? 1f : 0.45f);
+            Log.i(TAG, "mod " + label + " held=" + heldMods.contains(code));
         });
         strip.addView(btn);
     }
