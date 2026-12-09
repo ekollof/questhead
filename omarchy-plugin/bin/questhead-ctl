@@ -1,14 +1,53 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # questhead-ctl — the only thing the Omarchy widget runs. Fixed argv, no shell
 # interpolation from QML, validated values, JSON status on stdout.
+#
+# The server exposes a Unix socket ($XDG_RUNTIME_DIR/questhead.sock) with
+# {"cmd":"status"} and {"cmd":"set",...}. When it answers, tunables change live
+# and no service restart is needed; the env file is still updated so the values
+# survive a restart.
 set -euo pipefail
 
 UNIT="questhead.service"
 ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/questhead/env"
 STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/questhead"
+SOCKET="${XDG_RUNTIME_DIR:-/tmp}/questhead.sock"
 CLI="${QUESTHEAD_CLI:-$(command -v questhead || echo "$HOME/Work/questhead/questhead")}"
 
-die() { printf '{"error":"%s"}\n' "$1"; exit 1; }
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+log() { printf '%s %s\n' "$(date -Is 2>/dev/null || true)" "$*" >> "$STATE_DIR/plugin.log" 2>/dev/null || true; }
+
+die() {
+  log "ERROR $*"
+  printf '{"error":"%s"}\n' "$1"
+  exit 1
+}
+
+# One request to the control socket. Prints the reply; non-zero if absent.
+ctl() {
+  python3 - "$SOCKET" "$1" <<'PY' 2>/dev/null
+import os, socket, sys
+path, line = sys.argv[1], sys.argv[2]
+if not os.path.exists(path):
+    sys.exit(1)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+try:
+    s.connect(path)
+    s.sendall((line + "\n").encode())
+    reply = s.recv(65536).decode().strip()
+except Exception:
+    sys.exit(1)
+finally:
+    try:
+        s.close()
+    except Exception:
+        pass
+if not reply:
+    sys.exit(1)
+sys.stdout.write(reply)
+PY
+}
 
 read_env() {
   local key="$1" default="$2"
@@ -28,27 +67,36 @@ write_env() {
   fi
 }
 
-virtual_screens() {
-  hyprctl monitors -j 2>/dev/null \
-    | jq -r '[.[] | select(.name | startswith("HEADLESS")) | .name] | join(",")' 2>/dev/null \
-    || printf ''
-}
 status() {
-  local active enabled output fps bitrate codec encoder screens clients mode
+  local active enabled output fps bitrate codec encoder screens mode clients live
+
   active=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
   enabled=$(systemctl --user is-enabled "$UNIT" 2>/dev/null || true)
-  output=$(read_env QH_OUTPUT "$(cat "$STATE_DIR/headless" 2>/dev/null || echo '-')")
+
+  # Values the server knows about win; the env file is the fallback while the
+  # service is stopped.
   fps=$(read_env QH_FPS 60)
   bitrate=$(read_env QH_BITRATE 20)
   codec=$(read_env QH_CODEC auto)
   encoder=$(read_env QH_ENCODER auto)
-  screens=$(virtual_screens)
-  # `first(...) // ""` rather than `| head -1`: closing the pipe early makes
-  # jq die of SIGPIPE, and with `pipefail` that aborts the whole script.
+  clients=0
+  if live=$(ctl '{"cmd":"status"}'); then
+    # A server started by hand has no systemd unit, but it is still running.
+    active="active"
+    fps=$(printf '%s' "$live" | jq -r '.fps // empty' 2>/dev/null || printf '%s' "$fps")
+    bitrate=$(printf '%s' "$live" | jq -r '.bitrate // empty' 2>/dev/null || printf '%s' "$bitrate")
+    codec=$(printf '%s' "$live" | jq -r '.codec // empty' 2>/dev/null || printf '%s' "$codec")
+    encoder=$(printf '%s' "$live" | jq -r '.encoder // empty' 2>/dev/null || printf '%s' "$encoder")
+    clients=$(printf '%s' "$live" | jq -r '.sessions // 0' 2>/dev/null || echo 0)
+  fi
+
+  output=$(read_env QH_OUTPUT "$(cat "$STATE_DIR/headless" 2>/dev/null || echo '-')")
+  screens=$(hyprctl monitors -j 2>/dev/null \
+    | jq -r '[.[] | select(.name | startswith("HEADLESS")) | .name] | join(",")' 2>/dev/null \
+    || printf '')
   mode=$(hyprctl monitors -j 2>/dev/null \
     | jq -r --arg o "$output" 'first(.[] | select(.name == $o) | "\(.width)x\(.height)") // ""' 2>/dev/null \
     || true)
-  clients=$(ss -tnH state established 2>/dev/null | awk '$4 ~ /:7710$/ {n++} END {print n+0}')
 
   jq -nc \
     --argjson active "$([[ "$active" == "active" ]] && echo true || echo false)" \
@@ -84,7 +132,26 @@ case "${1:-status}" in
       QH_OUTPUT)   [[ "$value" =~ ^(HEADLESS-[0-9]+|DP-[0-9]+|HDMI-A-[0-9]+|eDP-[0-9]+)$ ]] || die "bad output" ;;
       *) die "unknown key" ;;
     esac
-    write_env "$key" "$value"
+
+    write_env "$key" "$value"   # persist for the next service start
+
+    case "$key" in
+      QH_FPS)     req="{\"cmd\":\"set\",\"fps\":$value}" ;;
+      QH_BITRATE) req="{\"cmd\":\"set\",\"bitrate\":$value}" ;;
+      QH_CODEC)   req="{\"cmd\":\"set\",\"codec\":\"$value\"}" ;;
+      QH_ENCODER) req="{\"cmd\":\"set\",\"encoder\":\"$value\"}" ;;
+      QH_OUTPUT)  req="" ;;
+    esac
+
+    if [[ -n "$req" ]] && ctl "$req" >/dev/null; then
+      log "set $key=$value live via socket"
+      status
+      exit 0
+    fi
+
+    # No running server to talk to: apply on next start, restart only if the
+    # service is up (e.g. an encoder change the socket could not take).
+    log "set $key=$value persisted; no live socket"
     if [[ "$(systemctl --user is-active "$UNIT" 2>/dev/null || true)" == "active" ]]; then
       systemctl --user restart "$UNIT"
     fi
@@ -98,10 +165,16 @@ case "${1:-status}" in
       on)
         mode="${3:-1920x1080@60}"
         [[ "$mode" =~ ^[0-9]{3,4}x[0-9]{3,4}@[0-9]{2,3}$ ]] || die "bad mode"
-        "$CLI" virtual-on --mode "$mode" >/dev/null 2>&1 || die "virtual-on failed"
+        log "screen on $mode via $CLI"
+        if ! out=$("$CLI" virtual-on --mode "$mode" 2>&1); then
+          log "virtual-on failed: $out"
+          die "virtual-on failed"
+        fi
+        log "screen on ok: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
         ;;
       off)
-        "$CLI" virtual-off --all >/dev/null 2>&1 || true
+        log "screen off"
+        "$CLI" virtual-off --all >/dev/null 2>&1 || log "virtual-off reported failure"
         ;;
       *) die "screen on|off" ;;
     esac

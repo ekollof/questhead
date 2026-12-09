@@ -81,18 +81,22 @@ BarWidget {
 
   function applyStatus(result) {
     if (result.state !== "ok") {
-      errorText = strings.t("error")
+      var detail = result.state
+      if (result.reason) detail += " · " + result.reason
+      if (result.stderr) detail += " · " + String(result.stderr).split("\n")[0]
+      errorText = strings.t("error") + " (" + detail + ")"
       return
     }
     try {
       var parsed = JSON.parse(result.stdout)
       if (parsed && parsed.error) {
-        errorText = String(parsed.error)
+        errorText = strings.t("error") + ": " + String(parsed.error)
         return
       }
       status = parsed
+      errorText = ""
     } catch (e) {
-      errorText = strings.t("error")
+      errorText = strings.t("error") + " (bad status JSON)"
     }
   }
 

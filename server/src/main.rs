@@ -266,6 +266,58 @@ fn query_output(name: &str) -> Option<Geometry> {
     None
 }
 
+/// Tunables that can change while the service keeps running. A codec change is
+/// announced to the client with a fresh config, which makes it rebuild its
+/// decoder for the new stream.
+struct Live {
+    fps: std::sync::RwLock<u32>,
+    bitrate: std::sync::RwLock<u32>,
+    codec: std::sync::RwLock<String>,
+    encoder: std::sync::RwLock<String>,
+}
+
+impl Live {
+    fn new(fps: u32, bitrate: u32, codec: &str, encoder: &str) -> Arc<Self> {
+        Arc::new(Live {
+            fps: std::sync::RwLock::new(fps),
+            bitrate: std::sync::RwLock::new(bitrate),
+            codec: std::sync::RwLock::new(codec.to_string()),
+            encoder: std::sync::RwLock::new(encoder.to_string()),
+        })
+    }
+
+    fn fps(&self) -> u32 {
+        *self.fps.read().unwrap()
+    }
+
+    fn bitrate(&self) -> u32 {
+        *self.bitrate.read().unwrap()
+    }
+
+    fn codec(&self) -> String {
+        self.codec.read().unwrap().clone()
+    }
+
+    fn encoder(&self) -> String {
+        self.encoder.read().unwrap().clone()
+    }
+
+    fn set(&self, fps: Option<u32>, bitrate: Option<u32>, codec: Option<String>, encoder: Option<String>) {
+        if let Some(f) = fps {
+            *self.fps.write().unwrap() = f;
+        }
+        if let Some(b) = bitrate {
+            *self.bitrate.write().unwrap() = b;
+        }
+        if let Some(c) = codec {
+            *self.codec.write().unwrap() = c;
+        }
+        if let Some(e) = encoder {
+            *self.encoder.write().unwrap() = e;
+        }
+    }
+}
+
 // ---- outputs ----------------------------------------------------------------
 
 /// Which output each live session is streaming, so a second panel gets its own
@@ -273,6 +325,40 @@ fn query_output(name: &str) -> Option<Geometry> {
 #[derive(Default)]
 struct Shared {
     active: std::sync::Mutex<HashMap<String, u32>>,
+    /// Live sessions, so a control request can retune them in place.
+    sessions: std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::Sender<Ev>>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl Shared {
+    fn busy_names(&self) -> Vec<String> {
+        self.active.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn register(&self, tx: tokio::sync::mpsc::Sender<Ev>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.sessions.lock().unwrap().insert(id, tx);
+        id
+    }
+
+    fn unregister(&self, id: u64) {
+        self.sessions.lock().unwrap().remove(&id);
+    }
+
+    fn count(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+
+    /// Ask every live session to pick up new tunables. Each one restarts its
+    /// capture and announces the result to its client.
+    fn retune(&self, fps: u32, bitrate: u32) {
+        let senders: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for tx in senders {
+            tokio::spawn(async move {
+                let _ = tx.send(Ev::Cmd(Cmd::Retune(fps, bitrate))).await;
+            });
+        }
+    }
 }
 
 impl Shared {
@@ -448,6 +534,8 @@ enum Cmd {
     Spawn(u32, u32),
     Remove(String),
     Resize(String, u32, u32),
+    /// Change frame rate / bitrate without restarting the service.
+    Retune(u32, u32),
 }
 
 struct Capture {
@@ -461,9 +549,12 @@ fn build_capture(
     width: u32,
     height: u32,
     output: &str,
+    fps: u32,
+    bitrate: u32,
+    encoder: &str,
 ) -> Vec<String> {
-    let br = format!("{}M", args.bitrate_mbps);
-    let fps = args.fps.to_string();
+    let br = format!("{bitrate}M");
+    let fps = fps.to_string();
     // Keyframe interval in frames: ~0.5s, so recovery after a drop is quick
     // without paying keyframe cost every frame.
     let gop = (args.fps / 2).max(10);
@@ -524,7 +615,7 @@ fn build_capture(
         "-f".into(),
         "/dev/stdout".into(),
     ];
-    if codec == Codec::Hevc && args.encoder != "x264" {
+    if codec == Codec::Hevc && encoder != "x264" {
         cmd.extend(
             [
                 "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
@@ -534,7 +625,7 @@ fn build_capture(
             ]
             .map(String::from),
         );
-    } else if args.encoder != "x264" {
+    } else if encoder != "x264" {
         cmd.extend(
             [
                 "-c", "h264_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
@@ -1251,7 +1342,12 @@ impl<'a> Streamer<'a> {
     }
 }
 
-async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) {
+async fn handle_client(
+    stream: TcpStream,
+    args: Arc<Args>,
+    shared: Arc<Shared>,
+    live: Arc<Live>,
+) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -1291,12 +1387,15 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                 .collect()
         })
         .unwrap_or_else(|| vec![Codec::H264]);
-    let pick = if args.codec == "auto" {
-        wants.iter().copied().find(|c| avail.contains(c))
-    } else {
-        Codec::parse(&args.codec).filter(|c| avail.contains(c))
+    let pick = {
+        let forced = live.codec();
+        if forced == "auto" {
+            wants.iter().copied().find(|c| avail.contains(c))
+        } else {
+            Codec::parse(&forced).filter(|c| avail.contains(c))
+        }
     };
-    let Some(codec) = pick else {
+    let Some(mut codec) = pick else {
         let msg = format!(
             "no common codec (client={:?} host={:?})",
             wants.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
@@ -1337,25 +1436,45 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
         hello.get("panel").and_then(|v| v.as_str()).unwrap_or("?")
     ));
 
-    let cfg_json = |w: u32, h: u32| {
+    // A config message is how the client learns to (re)build its decoder, so
+    // the same call carries live retunes as well as screen switches.
+    let cfg_json = |c: Codec, w: u32, h: u32, fps: u32, bitrate: u32| {
         json!({
-            "codec": codec.as_str(),
+            "codec": c.as_str(),
             "width": w,
             "height": h,
-            "fps": args.fps,
-            "bitrate": args.bitrate_mbps,
+            "fps": fps,
+            "bitrate": bitrate,
         })
         .to_string()
     };
-    if send_msg(&mut wr, T_CONFIG, cfg_json(width, height).as_bytes()).await.is_err() {
+    if send_msg(
+        &mut wr,
+        T_CONFIG,
+        cfg_json(codec, width, height, live.fps(), live.bitrate()).as_bytes(),
+    )
+    .await
+    .is_err()
+    {
         return;
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Ev>(64);
+    let session_id = shared.register(tx.clone());
     let mut current = start_output;
     shared.claim(&current);
     let mut generation = 1u64;
-    let cmdline = build_capture(&args, codec, width, height, &current);
+    let encoder = live.encoder();
+    let cmdline = build_capture(
+        &args,
+        codec,
+        width,
+        height,
+        &current,
+        live.fps(),
+        live.bitrate(),
+        &encoder,
+    );
     log(format!("capture: {}", cmdline.join(" ")));
     let mut cap = match spawn_capture(&cmdline, tx.clone(), generation).await {
         Ok(c) => c,
@@ -1384,7 +1503,7 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
     let mut st = Streamer {
         wr: &mut wr,
         fd,
-        bitrate_mbps: args.bitrate_mbps,
+        bitrate_mbps: live.bitrate(),
         started: Instant::now(),
         seen_key: false,
         need_key: false,
@@ -1419,6 +1538,57 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
             Some(Ev::Cmd(cmd)) => {
                 match cmd {
                     Cmd::List => {}
+                    Cmd::Retune(fps, bitrate) => {
+                        // Live change: rebuild the capture with the new
+                        // parameters. If the codec changed, the client is told
+                        // and rebuilds its decoder from the new config.
+                        let forced = live.codec();
+                        let next = if forced == "auto" {
+                            wants.iter().copied().find(|c| avail.contains(c)).unwrap_or(codec)
+                        } else {
+                            Codec::parse(&forced)
+                                .filter(|c| avail.contains(c) && wants.contains(c))
+                                .unwrap_or(codec)
+                        };
+                        let codec_changed = next != codec;
+                        log(format!(
+                            "retune fps={fps} bitrate={bitrate}M codec={} (was {})",
+                            next.as_str(),
+                            codec.as_str()
+                        ));
+                        cap.shutdown().await;
+                        codec = next;
+                        splitter = AnnexB::new(codec);
+                        st.seen_key = false;
+                        st.need_key = true;
+                        st.bitrate_mbps = bitrate;
+                        if send_msg(
+                            st.wr,
+                            T_CONFIG,
+                            cfg_json(codec, width, height, fps, bitrate).as_bytes(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        if codec_changed {
+                            log("codec changed; client told to rebuild its decoder");
+                        }
+                        generation += 1;
+                        let cmdline = build_capture(
+                            &args, codec, width, height, &current, fps, bitrate,
+                            &live.encoder(),
+                        );
+                        log(format!("capture: {}", cmdline.join(" ")));
+                        match spawn_capture(&cmdline, tx.clone(), generation).await {
+                            Ok(c) => cap = c,
+                            Err(e) => {
+                                log(format!("retune capture failed: {e}"));
+                                break;
+                            }
+                        }
+                    }
                     Cmd::Select(name) => {
                         let outs = read_monitors().await;
                         if !outs.iter().any(|o| o.name == name) {
@@ -1436,13 +1606,13 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                             splitter = AnnexB::new(codec);
                             st.seen_key = false;
                             st.need_key = true;
-                            if send_msg(st.wr, T_CONFIG, cfg_json(w, h).as_bytes())
+                            if send_msg(st.wr, T_CONFIG, cfg_json(codec, w, h, live.fps(), live.bitrate()).as_bytes())
                                 .await
                                 .is_err()
                             {
                                 break;
                             }
-                            let cmdline = build_capture(&args, codec, w, h, &current);
+                            let cmdline = build_capture(&args, codec, w, h, &current, live.fps(), live.bitrate(), &live.encoder());
                             generation += 1;
                             log(format!("capture: {}", cmdline.join(" ")));
                             match spawn_capture(&cmdline, tx.clone(), generation).await {
@@ -1470,8 +1640,8 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                             splitter = AnnexB::new(codec);
                             st.seen_key = false;
                             st.need_key = true;
-                            let _ = send_msg(st.wr, T_CONFIG, cfg_json(gw, gh).as_bytes()).await;
-                            let cmdline = build_capture(&args, codec, gw, gh, &current);
+                            let _ = send_msg(st.wr, T_CONFIG, cfg_json(codec, gw, gh, live.fps(), live.bitrate()).as_bytes()).await;
+                            let cmdline = build_capture(&args, codec, gw, gh, &current, live.fps(), live.bitrate(), &live.encoder());
                             generation += 1;
                             log(format!("capture: {}", cmdline.join(" ")));
                             if let Ok(c) = spawn_capture(&cmdline, tx.clone(), generation).await {
@@ -1513,7 +1683,7 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                                     splitter = AnnexB::new(codec);
                                     st.seen_key = false;
                                     st.need_key = true;
-                                    if send_msg(st.wr, T_CONFIG, cfg_json(gw, gh).as_bytes())
+                                    if send_msg(st.wr, T_CONFIG, cfg_json(codec, gw, gh, live.fps(), live.bitrate()).as_bytes())
                                         .await
                                         .is_err()
                                     {
@@ -1521,7 +1691,7 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
                                     }
                                     generation += 1;
                                     let cmdline =
-                                        build_capture(&args, codec, gw, gh, &current);
+                                        build_capture(&args, codec, gw, gh, &current, live.fps(), live.bitrate(), &live.encoder());
                                     log(format!("capture: {}", cmdline.join(" ")));
                                     if let Ok(c) =
                                         spawn_capture(&cmdline, tx.clone(), generation).await
@@ -1569,18 +1739,150 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) 
             .await;
     }
     shared.release(&current);
+    shared.unregister(session_id);
     cap.shutdown().await;
+}
+
+// ---- control socket ---------------------------------------------------------
+
+/// Unix socket so the shell plugin can read state and retune a *running*
+/// server. Path: $XDG_RUNTIME_DIR/questhead.sock, else the state dir.
+fn control_path() -> PathBuf {
+    if let Ok(run) = std::env::var("XDG_RUNTIME_DIR") {
+        if !run.is_empty() {
+            return PathBuf::from(run).join("questhead.sock");
+        }
+    }
+    state_dir().join("control.sock")
+}
+
+async fn control_reply(line: &str, live: &Live, shared: &Shared) -> Value {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return json!({"ok": false, "error": "bad json"});
+    };
+    match v.get("cmd").and_then(|c| c.as_str()).unwrap_or("") {
+        "status" => json!({
+            "ok": true,
+            "fps": live.fps(),
+            "bitrate": live.bitrate(),
+            "codec": live.codec(),
+            "encoder": live.encoder(),
+            "sessions": shared.count(),
+            "outputs": shared.busy_names(),
+        }),
+        "set" => {
+            let fps = v.get("fps").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let bitrate = v.get("bitrate").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let codec = v.get("codec").and_then(|x| x.as_str()).map(str::to_string);
+            let encoder = v.get("encoder").and_then(|x| x.as_str()).map(str::to_string);
+
+            if let Some(f) = fps {
+                if !(1..=240).contains(&f) {
+                    return json!({"ok": false, "error": "bad fps"});
+                }
+            }
+            if let Some(b) = bitrate {
+                if !(1..=200).contains(&b) {
+                    return json!({"ok": false, "error": "bad bitrate"});
+                }
+            }
+            if let Some(c) = &codec {
+                if !["auto", "h264", "hevc"].contains(&c.as_str()) {
+                    return json!({"ok": false, "error": "bad codec"});
+                }
+            }
+            if let Some(e) = &encoder {
+                if !["auto", "vaapi", "x264"].contains(&e.as_str()) {
+                    return json!({"ok": false, "error": "bad encoder"});
+                }
+            }
+            if fps.is_none() && bitrate.is_none() && codec.is_none() && encoder.is_none() {
+                return json!({"ok": false, "error": "nothing to set"});
+            }
+
+            live.set(fps, bitrate, codec, encoder);
+            let (f, b) = (live.fps(), live.bitrate());
+            log(format!(
+                "control: set fps={f} bitrate={b}M codec={} encoder={}",
+                live.codec(),
+                live.encoder()
+            ));
+            if shared.count() > 0 {
+                shared.retune(f, b);
+            }
+            json!({
+                "ok": true,
+                "fps": f,
+                "bitrate": b,
+                "codec": live.codec(),
+                "encoder": live.encoder(),
+                "sessions": shared.count(),
+            })
+        }
+        other => json!({"ok": false, "error": format!("unknown command: {other}")}),
+    }
+}
+
+async fn control_server(path: PathBuf, live: Arc<Live>, shared: Arc<Shared>) {
+    let _ = std::fs::remove_file(&path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            log(format!("control socket {} failed: {e}", path.display()));
+            return;
+        }
+    };
+    log(format!("control socket {}", path.display()));
+
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let live = live.clone();
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut used = 0usize;
+            loop {
+                let n = match stream.read(&mut buf[used..]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                used += n;
+                while let Some(pos) = buf[..used].iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    buf.copy_within(pos + 1..used, 0);
+                    used -= pos + 1;
+                    let reply = control_reply(&line, &live, &shared).await;
+                    let mut out = reply.to_string();
+                    out.push('\n');
+                    if stream.write_all(out.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
 }
 
 // ---- main -------------------------------------------------------------------
 
-async fn serve_on(listener: TcpListener, args: Arc<Args>, shared: Arc<Shared>) {
+async fn serve_on(
+    listener: TcpListener,
+    args: Arc<Args>,
+    shared: Arc<Shared>,
+    live: Arc<Live>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let a = args.clone();
                 let s = shared.clone();
-                tokio::spawn(async move { handle_client(stream, a, s).await });
+                let l = live.clone();
+                tokio::spawn(async move { handle_client(stream, a, s, l).await });
             }
             Err(e) => {
                 log(format!("accept error: {e}"));
@@ -1632,6 +1934,7 @@ async fn main() {
 
     let mut listeners = Vec::new();
     let shared: Arc<Shared> = Arc::new(Shared::default());
+    let live = Live::new(args.fps, args.bitrate_mbps, &args.codec, &args.encoder);
     if let Ok(l) = TcpListener::bind(("::", args.port)).await {
         listeners.push(l);
     }
@@ -1648,10 +1951,18 @@ async fn main() {
         }
     }
 
+    let control = control_path();
+    {
+        let live = live.clone();
+        let shared = shared.clone();
+        tokio::spawn(async move { control_server(control, live, shared).await });
+    }
+
     for l in listeners {
         let a = args.clone();
         let s = shared.clone();
-        tokio::spawn(serve_on(l, a, s));
+        let lv = live.clone();
+        tokio::spawn(serve_on(l, a, s, lv));
     }
 
     let _ = tokio::signal::ctrl_c().await;
