@@ -159,6 +159,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
      */
     static class AspectFrame extends FrameLayout {
         private double aspect = 16.0 / 9.0;
+        private int lastW = -1;
+        private int lastH = -1;
 
         AspectFrame(Context c) {
             super(c);
@@ -184,6 +186,14 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                 } else {
                     nw = w;                       // letterbox
                     nh = (int) Math.round(w / aspect);
+                }
+                if (nw != lastW || nh != lastH) {
+                    lastW = nw;
+                    lastH = nh;
+                    Log.i(TAG, "layout: panel " + w + "x" + h
+                            + " video " + nw + "x" + nh
+                            + " videoAspect " + String.format("%.3f", aspect)
+                            + " panelAspect " + String.format("%.3f", boxAspect));
                 }
                 super.onMeasure(
                         MeasureSpec.makeMeasureSpec(nw, MeasureSpec.EXACTLY),
