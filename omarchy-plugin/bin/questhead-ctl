@@ -49,8 +49,32 @@ sys.stdout.write(reply)
 PY
 }
 
-read_env() {
-  local key="$1" default="$2"
+# A server started by hand (./questhead serve, or a stray setsid instance) is
+# unknown to systemd but still holds the port. Stop it too, or "stop" looks
+# like it does nothing.
+stop_server() {
+  systemctl --user stop "$UNIT" 2>/dev/null || true
+
+  local pids pid cmd
+  pids=$(ss -tlnpH 2>/dev/null | grep ':7710 ' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)
+  for pid in $pids; do
+    [[ -r "/proc/$pid/cmdline" ]] || continue
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    case "$cmd" in
+      *questhead-server*)
+        log "stopping hand-started server pid $pid"
+        kill "$pid" 2>/dev/null || true
+        ;;
+    esac
+  done
+  rm -f "$SOCKET" 2>/dev/null || true
+}
+
+port_busy() {
+  ss -tlnH 2>/dev/null | grep -q ':7710 '
+}
+
+read_env() {  local key="$1" default="$2"
   local value=""
   [[ -f "$ENV_FILE" ]] && value=$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true)
   printf '%s' "${value:-$default}"
@@ -117,9 +141,25 @@ case "${1:-status}" in
     status
     ;;
 
-  start)   systemctl --user start "$UNIT";  status ;;
-  stop)    systemctl --user stop "$UNIT";   status ;;
-  restart) systemctl --user restart "$UNIT"; status ;;
+  start)
+    if port_busy && ! systemctl --user is-active --quiet "$UNIT"; then
+      log "start: port 7710 already held outside systemd; reporting as running"
+    else
+      systemctl --user start "$UNIT"
+    fi
+    status
+    ;;
+
+  stop)
+    stop_server
+    status
+    ;;
+
+  restart)
+    stop_server
+    systemctl --user start "$UNIT"
+    status
+    ;;
 
   # set KEY VALUE — only the tunables the widget exposes, values constrained.
   set)
