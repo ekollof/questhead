@@ -84,10 +84,10 @@ impl Args {
     fn parse() -> Result<Args, String> {
         let mut a = Args {
             port: 7710,
-            width: 2560,
-            height: 1440,
+            width: 1920,
+            height: 1080,
             fps: 60,
-            bitrate_mbps: 6,
+            bitrate_mbps: 20,
             codec: "auto".into(),
             encoder: "auto".into(),
             output: "HEADLESS-1".into(),
@@ -253,6 +253,12 @@ fn build_capture(
 ) -> Vec<String> {
     let br = format!("{}M", args.bitrate_mbps);
     let fps = args.fps.to_string();
+    // Keyframe interval in frames: ~0.5s, so recovery after a drop is quick
+    // without paying keyframe cost every frame.
+    let gop = (args.fps / 2).max(10);
+    let g_opt = format!("g={gop}");
+    let keyint = format!("keyint={gop}:min-keyint={gop}:repeat-headers=1");
+    let g_flag = gop.to_string();
 
     if args.test {
         let src = format!("testsrc=size={width}x{height}:rate={fps}");
@@ -273,7 +279,7 @@ fn build_capture(
             cmd.extend(
                 [
                     "-c:v", "libx265", "-b:v", &br, "-maxrate", &br, "-bufsize", &br,
-                    "-x265-params", "keyint=15:min-keyint=15:repeat-headers=1",
+                    "-x265-params", &keyint,
                     "-f", "hevc", "-",
                 ]
                 .map(String::from),
@@ -282,7 +288,7 @@ fn build_capture(
             cmd.extend(
                 [
                     "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                    "-b:v", &br, "-maxrate", &br, "-bufsize", &br, "-g", "15", "-bf", "0",
+                    "-b:v", &br, "-maxrate", &br, "-bufsize", &br, "-g", &g_flag, "-bf", "0",
                     "-pix_fmt", "yuv420p", "-f", "h264", "-",
                 ]
                 .map(String::from),
@@ -311,7 +317,9 @@ fn build_capture(
         cmd.extend(
             [
                 "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
-                "-p", "g=15", "--muxer", "hevc",
+                // maxrate matters: without it the encoder undershoots on static
+                // content and the 128K AVIO buffer turns into ~0.5s of latency.
+                "-p", &format!("maxrate={br}"), "-p", &g_opt, "--muxer", "hevc",
             ]
             .map(String::from),
         );
@@ -319,7 +327,7 @@ fn build_capture(
         cmd.extend(
             [
                 "-c", "h264_vaapi", "-d", "/dev/dri/renderD128", "-p", &format!("b={br}"),
-                "-p", "g=15", "--muxer", "h264",
+                "-p", &format!("maxrate={br}"), "-p", &g_opt, "--muxer", "h264",
             ]
             .map(String::from),
         );
@@ -327,7 +335,7 @@ fn build_capture(
         cmd.extend(
             [
                 "-c", "libx264", "-p", "preset=veryfast", "-p", "tune=zerolatency",
-                "-p", "g=15", "-p", "bf=0", "-p", &format!("b={br}"),
+                "-p", &g_opt, "-p", "bf=0", "-p", &format!("b={br}"),
                 "--muxer", "h264",
             ]
             .map(String::from),
