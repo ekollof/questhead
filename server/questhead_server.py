@@ -232,8 +232,20 @@ async def handle_client(reader, writer, args):
     cmd, actual = build_capture_cmd(args, pick, width, height, args.fps, args.bitrate_mbps)
     log("capture:", " ".join(cmd))
     try:
+        from collections import deque
+        err_tail: deque[str] = deque(maxlen=10)
+
+        async def drain_stderr():
+            assert proc.stderr is not None
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    return
+                err_tail.append(line.decode(errors="replace").rstrip())
+
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        err_task = asyncio.create_task(drain_stderr())
     except FileNotFoundError as e:
         write_msg(writer, T_ERROR, f"missing backend: {e}".encode())
         writer.close()
@@ -279,7 +291,17 @@ async def handle_client(reader, writer, args):
         pass
     finally:
         log(f"session end: frames~{frames} dropped~{dropped}")
+        if err_tail:
+            log("ffmpeg stderr:", " | ".join(err_tail))
+        if frames == 0 and err_tail:
+            try:
+                write_msg(writer, T_ERROR,
+                          ("encoder failed: " + " | ".join(err_tail)).encode())
+                await writer.drain()
+            except Exception:
+                pass
         input_task.cancel()
+        err_task.cancel()
         try:
             proc.terminate()
         except ProcessLookupError:

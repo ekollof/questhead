@@ -7,10 +7,12 @@ import android.media.MediaFormat;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.util.Log;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -35,6 +37,7 @@ import java.util.List;
  */
 public class QuestHeadActivity extends Activity implements SurfaceHolder.Callback {
     static final String SERVICE = "_questhead._tcp";
+    static final String TAG = "QuestHead";
     static final int T_HELLO = 0x10, T_CONFIG = 0x01, T_VIDEO = 0x02,
             T_INPUT = 0x11, T_REFUSE = 0x18, T_ERROR = 0x04;
 
@@ -188,6 +191,15 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                     surface.setVisibility(View.VISIBLE);
                     back.setVisibility(View.VISIBLE);
                 });
+                // The Surface must exist before MediaCodec.configure, else
+                // output renders nowhere (black screen, no error). It was
+                // GONE until just now, so wait for the holder callback.
+                long t0 = SystemClock.uptimeMillis();
+                while (!surface.getHolder().getSurface().isValid()
+                        && SystemClock.uptimeMillis() - t0 < 5000) {
+                    try { Thread.sleep(100); } catch (InterruptedException ie) { return; }
+                }
+                Log.i(TAG, "surface valid=" + surface.getHolder().getSurface().isValid());
                 startDecoder(codec);
                 // video loop
                 byte[] hdr = new byte[13]; // pts u64 + flags u8 + we read type/len separately
@@ -223,6 +235,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         decoder.start();
     }
 
+    int framesIn = 0, framesOut = 0;
+
     void feedDecoder(byte[] data, int off, int len, long pts, int flags) {
         try {
             int idx = decoder.dequeueInputBuffer(10000);
@@ -233,14 +247,23 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                 bb.put(data, off, n);
                 decoder.queueInputBuffer(idx, 0, n,
                         pts, (flags & 1) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                framesIn++;
             }
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             int o = decoder.dequeueOutputBuffer(info, 0);
             while (o >= 0) {
                 decoder.releaseOutputBuffer(o, true);
+                framesOut++;
                 o = decoder.dequeueOutputBuffer(info, 0);
             }
-        } catch (Exception ignored) {}
+            if ((framesIn & 63) == 0) {
+                final String s = "in=" + framesIn + " out=" + framesOut;
+                Log.i(TAG, s);
+                runOnUiThread(() -> status.setText(s));
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "feedDecoder failed", e);
+        }
     }
 
     void send(int type, byte[] p) {
