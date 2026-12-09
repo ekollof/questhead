@@ -13,12 +13,21 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:resizeableActivity="true">
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:configChanges="keyboard|keyboardHidden|screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
+                <!-- Tells vrshell to host this as a spatial app instead of a
+                     plain 2D panel. Without it the Layout SDK windows are
+                     embedded surfaces with no input channels. -->
+                <action android:name="com.oculus.vrshell.SHELL_MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <meta-data
+                android:name="com.oculus.vrshell.supports_layers"
+                android:value="true" />
             <layout
                 android:defaultWidth="560dp"
                 android:defaultHeight="760dp"
