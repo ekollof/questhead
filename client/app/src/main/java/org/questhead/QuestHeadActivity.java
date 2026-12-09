@@ -1369,8 +1369,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     /** Match the panel to the incoming video so nothing is stretched. */
     void setVideoAspect(int w, int h) {
         if (w <= 0 || h <= 0 || surfaceBox == null) return;
-        Log.i(TAG, "video aspect " + w + "x" + h + " = " + ((double) w / h));
-        surfaceBox.setAspect((double) w / (double) h);
+        final double aspect = (double) w / (double) h;
+        Log.i(TAG, "video aspect " + w + "x" + h + " = " + aspect);
+        // requestLayout() must run on the UI thread; this is called from the
+        // network thread when a new config arrives.
+        runOnUiThread(() -> surfaceBox.setAspect(aspect));
     }
 
     void releaseDecoder() {        try {
