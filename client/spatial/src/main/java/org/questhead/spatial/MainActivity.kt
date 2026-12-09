@@ -1,6 +1,7 @@
 package org.questhead.spatial
 
 import android.content.Context
+import android.content.Intent
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
@@ -9,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,22 +38,21 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import metavrx.layout.compose.SpatialScene
-import metavrx.layout.window.compose.SpatialWindow
-import metavrx.layout.window.compose.layout.WindowAnchor
-import metavrx.layout.window.compose.layout.WindowModifier
-import metavrx.layout.window.compose.layout.anchor
-import metavrx.layout.window.compose.layout.offset
-import metavrx.layout.window.compose.layout.size
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -71,8 +73,7 @@ class MainActivity : ComponentActivity() {
     private val hosts = mutableStateListOf<Host>()
     private var connected by mutableStateOf<Host?>(null)
     private val outputs = mutableStateListOf<Proto.Output>()
-    private val open = mutableStateListOf<String>()
-    private var info by mutableStateOf<Proto.StreamInfo?>(null)
+    private val open = ScreenRegistry.open
     private var busy by mutableStateOf(false)
     private var message by mutableStateOf("")
 
@@ -86,7 +87,7 @@ class MainActivity : ComponentActivity() {
         Log.i(TAG, "onCreate")
 
         setContent {
-            SpatialScene(theme = { content -> MaterialTheme { content() } }) {
+            MaterialTheme {
                 Surface(color = Palette.bg) {
                     val host = connected
                     if (host == null) {
@@ -96,59 +97,23 @@ class MainActivity : ComponentActivity() {
                             host = host,
                             outputs = outputs,
                             open = open,
-                            info = info,
                             busy = busy,
                             message = message,
-                            onToggle = { name ->
-                                if (open.contains(name)) open.remove(name) else open.add(name)
-                            },
+                            onToggle = { name -> openScreen(name) },
                             onSpawn = { w, h -> spawn(w, h) },
                             onRemove = { name -> remove(name) },
                             onRefresh = { refreshOutputs() },
                             onDisconnect = {
                                 connected = null
-                                open.clear()
                                 outputs.clear()
-                                info = null
                             },
                         )
-                    }
-                }
-
-                val host = connected
-                if (host != null) {
-                    for (name in open.toList()) {
-                        val out = outputs.firstOrNull { it.name == name } ?: continue
-                        // 1024dp wide, height from the real aspect: the whole
-                        // point of the spatial client.
-                        val widthDp = 1024
-                        val heightDp = (widthDp / out.aspect).toInt().coerceIn(220, 1500)
-                        val index = open.indexOf(name).coerceAtLeast(0)
-                        SpatialWindow(
-                            key = "screen-$name",
-                            modifier = WindowModifier.size(widthDp.dp, heightDp.dp)
-                                .anchor(WindowAnchor.Start)
-                                // Measured empirically: offsets run opposite to
-                                // the assumption, so negative x places the
-                                // screen to the right of the control panel,
-                                // clear of it. Screens cascade downwards.
-                                .offset(
-                                    -(widthDp + 600).dp,
-                                    (index * (heightDp + 80)).dp,
-                                ),
-                        ) {
-                            ScreenWindow(host.address, host.port, name, ::onStreamInfo)
-                        }
                     }
                 }
             }
         }
 
         startDiscovery()
-    }
-
-    private fun onStreamInfo(si: Proto.StreamInfo) {
-        runOnUiThread { info = si }
     }
 
     // ---- discovery --------------------------------------------------------
@@ -255,14 +220,10 @@ class MainActivity : ComponentActivity() {
 
     private fun applyOutputs(result: Pair<List<Proto.Output>, String>?) {
         if (result == null) return
-        val (list, current) = result
+        val (list, _) = result
         runOnUiThread {
             outputs.clear()
             outputs.addAll(list)
-            if (open.isEmpty() && current.isNotEmpty() && list.any { it.name == current }) {
-                open.add(current)
-            }
-            open.retainAll { name -> list.any { it.name == name } }
             message = ""
             busy = false
         }
@@ -273,6 +234,23 @@ class MainActivity : ComponentActivity() {
         busy = true
         message = "connecting…"
         refreshOutputs()
+    }
+
+    /** Open one screen as its own Home panel, adjacent to this control panel. */
+    private fun openScreen(name: String) {
+        val host = connected ?: return
+        if (open.contains(name)) return
+        val i = Intent(this, ScreenActivity::class.java).apply {
+            putExtra("host", host.address)
+            putExtra("port", host.port)
+            putExtra("output", name)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                    or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
+            )
+        }
+        startActivity(i)
     }
 
     private fun refreshOutputs() {
@@ -313,7 +291,7 @@ class MainActivity : ComponentActivity() {
 
 private data class Host(val name: String, val address: String, val port: Int)
 
-private object Palette {
+internal object Palette {
     val bg = Color(0xFF111118)
     val card = Color(0xFF23232F)
     val cardOpen = Color(0xFF1B3A31)
@@ -442,7 +420,6 @@ private fun ControlPanel(
     host: Host,
     outputs: List<Proto.Output>,
     open: List<String>,
-    info: Proto.StreamInfo?,
     busy: Boolean,
     message: String,
     onToggle: (String) -> Unit,
@@ -459,14 +436,7 @@ private fun ControlPanel(
         Text(host.name, fontSize = 26.sp, fontWeight = FontWeight.SemiBold, color = Palette.text)
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (info != null) {
-                Chip(info.codec.uppercase())
-                Chip("${info.width}×${info.height}")
-                Chip("${info.fps} fps")
-                Chip("${info.bitrate} Mbps")
-            } else {
-                Chip("not streaming yet")
-            }
+            Chip("each screen opens in its own window")
         }
 
         HorizontalDivider(color = Palette.line, modifier = Modifier.padding(vertical = 6.dp))
@@ -528,15 +498,118 @@ private fun ScreenWindow(
     port: Int,
     output: String,
     onInfo: (Proto.StreamInfo) -> Unit,
+    onDrag: (Dp, Dp) -> Unit,
 ) {
-    AndroidView(
-        factory = { ctx ->
-            ScreenPanel(ctx, host, port, output).also { panel ->
-                panel.onStreamInfo = onInfo
-                panel.start()
-            }
-        },
-        modifier = Modifier.fillMaxSize(),
-        onRelease = { it.stop() },
-    )
+    val density = LocalDensity.current
+    val panel = remember { mutableStateOf<ScreenPanel?>(null) }
+    val mods = remember { mutableStateListOf<Int>() }
+    Column(Modifier.fillMaxSize()) {
+        // Layout SDK windows are placed by the app, not draggable by the
+        // system, so this bar is the grab handle for the whole window.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+                .background(Color(0xF21C1C26))
+                .pointerInput(Unit) {
+                    detectDragGestures { change, amount ->
+                        change.consume()
+                        onDrag(
+                            with(density) { amount.x.toDp() },
+                            with(density) { amount.y.toDp() },
+                        )
+                    }
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                "⠿  $output",
+                fontSize = 12.sp,
+                color = Color(0xFF9C9CAD),
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                factory = { ctx ->
+                    ScreenPanel(ctx, host, port, output).also { p ->
+                        p.onStreamInfo = onInfo
+                        panel.value = p
+                        p.start()
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = {
+                    it.stop()
+                    panel.value = null
+                },
+            )
+            // Embedded views do not get ray presses inside a Layout SDK
+            // window; Compose does, so the whole video area is a pointer pad.
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        var pressed = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val c = event.changes.firstOrNull() ?: continue
+                            val nx = (c.position.x / size.width).coerceIn(0f, 1f)
+                            val ny = (c.position.y / size.height).coerceIn(0f, 1f)
+                            panel.value?.pointerMove(nx, ny)
+                            if (c.pressed != pressed) {
+                                pressed = c.pressed
+                                panel.value?.pointerButton(1, pressed)
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .background(Color(0xF2111118))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
+            KeyChip("Tab") { panel.value?.pointerKey(15, mods) }
+            KeyChip("⏎") { panel.value?.pointerKey(28, mods) }
+            KeyChip("←") { panel.value?.pointerKey(105, mods) }
+            KeyChip("↑") { panel.value?.pointerKey(103, mods) }
+            KeyChip("↓") { panel.value?.pointerKey(108, mods) }
+            KeyChip("→") { panel.value?.pointerKey(106, mods) }
+            KeyChip("L") { panel.value?.pointerClick(1) }
+            KeyChip("M") { panel.value?.pointerClick(2) }
+            KeyChip("R") { panel.value?.pointerClick(3) }
+            ModChip("Ctrl", 29, mods)
+            ModChip("Alt", 56, mods)
+            ModChip("Super", 125, mods)
+            ModChip("Shift", 42, mods)
+        }
+    }
+}
+
+@Composable
+private fun KeyChip(label: String, active: Boolean = false, onClick: () -> Unit) {
+    Surface(
+        color = if (active) Color(0xFF2E4A3C) else Color(0xFF23232F),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.clickable { onClick() },
+    ) {
+        Text(
+            label,
+            fontSize = 12.sp,
+            color = if (active) Palette.accent else Color(0xFFD6D6E2),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun ModChip(label: String, code: Int, mods: MutableList<Int>) {
+    KeyChip(label, active = mods.contains(code)) {
+        if (!mods.remove(code)) mods.add(code)
+    }
 }

@@ -23,6 +23,8 @@ import java.io.DataOutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -62,6 +64,12 @@ class ScreenPanel(
     @Volatile private var outputStream: DataOutputStream? = null
     @Volatile private var running = true
 
+    /**
+     * Pointer callbacks run on the main thread, where Android forbids network
+     * I/O. Queue input and let one writer thread own the socket.
+     */
+    private val outbox = LinkedBlockingQueue<String>(256)
+
     /** Reports the negotiated stream settings so the control panel can show them. */
     var onStreamInfo: ((Proto.StreamInfo) -> Unit)? = null
 
@@ -79,7 +87,6 @@ class ScreenPanel(
     init {
         addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(buildChips(), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 startDecoderIfReady()
@@ -94,6 +101,38 @@ class ScreenPanel(
 
         surface.setOnTouchListener { v, e -> onTouch(v, e) }
         surface.setOnHoverListener { v, e -> onHover(v, e) }
+        // Ray clicks can arrive as mouse-generic events in a spatial window
+        // (Compose sees them, the embedded View does not always get ACTION_DOWN).
+        surface.setOnGenericMotionListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val b = when (e.actionButton) {
+                        MotionEvent.BUTTON_SECONDARY -> 3
+                        MotionEvent.BUTTON_TERTIARY -> 2
+                        else -> 1
+                    }
+                    Log.i("QHSpatial", "generic button $b down=${e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS}")
+                    button(b, e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
+                    true
+                }
+
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    val (nx, ny) = norm(v, e)
+                    ring.at(nx, ny)
+                    moveTo(nx, ny)
+                    true
+                }
+
+                MotionEvent.ACTION_SCROLL -> {
+                    val dy = -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f
+                    if (dy != 0f) scrollBy(dy)
+                    true
+                }
+
+                else -> false
+            }
+        }
         isFocusable = true
         isFocusableInTouchMode = true
         requestFocus()
@@ -160,7 +199,31 @@ class ScreenPanel(
         }
     }
 
-    private fun click(buttonIndex: Int) {
+    // ---- Compose input bridge --------------------------------------------
+
+    /** Move the desktop pointer and the local ring together. */
+    fun pointerMove(nx: Float, ny: Float) {
+        ring.at(nx, ny)
+        moveTo(nx, ny)
+    }
+
+    fun pointerButton(b: Int, down: Boolean) = button(b, down)
+
+    fun pointerScroll(dy: Float) = scrollBy(dy)
+
+    fun pointerClick(b: Int) = click(b)
+
+    /** Latch modifiers around one key tap, for the Compose key strip. */
+    fun pointerKey(code: Int, mods: List<Int>) {
+        for (m in mods) keyRaw(m, true)
+        try {
+            keyTap(code)
+        } finally {
+            for (m in mods.reversed()) keyRaw(m, false)
+        }
+    }
+
+    fun click(buttonIndex: Int) {
         sendWithMods {
             button(buttonIndex, true)
             button(buttonIndex, false)
@@ -208,6 +271,7 @@ class ScreenPanel(
                 .put("codecs", org.json.JSONArray().put("hevc").put("h264"))
                 .put("output", output)
             Proto.write(out, Proto.T_HELLO, hello.toString().toByteArray())
+            thread(name = "qh-panel-input-$output") { inputWriter(out) }
 
             while (running) {
                 val msg = Proto.read(input) ?: break
@@ -303,17 +367,38 @@ class ScreenPanel(
 
     // ---- input -----------------------------------------------------------
 
-    private fun send(type: Int, json: JSONObject) {
-        val out = outputStream ?: return
-        try {
-            synchronized(this) { Proto.write(out, type, json.toString().toByteArray()) }
-        } catch (_: Exception) {
+    private fun inputWriter(out: DataOutputStream) {
+        while (running) {
+            val line = try {
+                outbox.poll(500, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                break
+            } ?: continue
+            try {
+                Proto.write(out, Proto.T_INPUT, line.toByteArray())
+            } catch (e: Exception) {
+                if (running) Log.w(TAG, "$output input write failed: ${e.message}")
+                break
+            }
         }
+    }
+
+    private fun send(type: Int, json: JSONObject) {
+        if (type != Proto.T_INPUT) return
+        if (outbox.remainingCapacity() == 0) outbox.poll()
+        outbox.offer(json.toString())
     }
 
     private fun moveTo(nx: Float, ny: Float) {
         try {
             send(Proto.T_INPUT, JSONObject().put("t", "move").put("x", nx).put("y", ny))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scrollBy(dy: Float) {
+        try {
+            send(Proto.T_INPUT, JSONObject().put("t", "scroll").put("dy", dy))
         } catch (_: Exception) {
         }
     }
