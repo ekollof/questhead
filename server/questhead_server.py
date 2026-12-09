@@ -292,7 +292,35 @@ async def handle_client(reader, writer, args):
     pts0 = time.monotonic()
     keyframes = frames = dropped = 0
     seen_key = False
-    cap_file = open(cap_path, "rb") if cap_path else None
+    cap_file = None
+    if cap_path:
+        # wf-recorder takes ~1 s to init VA-API before creating its output;
+        # opening too early raises FileNotFoundError and drops the client
+        # ("disconnected: null" on the Quest, 2026-12-09).
+        for _ in range(100):
+            if os.path.exists(cap_path):
+                break
+            if proc.returncode is not None:
+                break
+            await asyncio.sleep(0.1)
+        try:
+            cap_file = open(cap_path, "rb")
+        except FileNotFoundError:
+            log("capture file never appeared; encoder said:",
+                " | ".join(err_tail) or "(nothing)")
+            try:
+                write_msg(writer, T_ERROR, b"encoder failed to start")
+                await writer.drain()
+            except Exception:
+                pass
+            input_task.cancel()
+            err_task.cancel()
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            writer.close()
+            return
     async def read_chunk() -> bytes:
         if cap_file is None:
             assert proc.stdout is not None
