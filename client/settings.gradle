@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "QuestHead"
-include(":app", ":spike", ":spatial")
+include(":app", ":spike", ":spatial", ":spatialsk")

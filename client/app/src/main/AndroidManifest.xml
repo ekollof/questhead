@@ -23,15 +23,80 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <!-- A 2D panel activity, not an immersive VR app: this is what
+                     lets Horizon OS run QuestHead in Home and in passthrough. -->
+                <category android:name="com.oculus.intent.category.2D" />
             </intent-filter>
-            <!-- Horizon OS panel sizing: 1024x640dp is the recommended
-                 landscape default. Per-panel aspect locking is only available
-                 to Spatial SDK panels, so the app letterboxes instead. -->
+            <!-- Horizon OS panel sizing. Landscape panels default to
+                 1024x640dp (16:10); 1280x720dp keeps the common 16:9 monitor
+                 shape even when the generic launcher entry is used. -->
             <layout
-                android:defaultWidth="1024dp"
-                android:defaultHeight="640dp"
+                android:defaultWidth="1280dp"
+                android:defaultHeight="720dp"
                 android:minWidth="640dp"
                 android:minHeight="360dp" />
+        </activity>
+
+        <!-- Shaped launcher entries: each opens as a normal Home panel with a
+             window already matching the monitor it is meant to mirror. -->
+        <activity
+            android:name=".QuestHead169"
+            android:exported="true"
+            android:label="QuestHead 16:9"
+            android:screenOrientation="landscape"
+            android:documentLaunchMode="always"
+            android:resizeableActivity="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.oculus.intent.category.2D" />
+            </intent-filter>
+            <layout
+                android:defaultWidth="1280dp"
+                android:defaultHeight="720dp"
+                android:minWidth="640dp"
+                android:minHeight="360dp" />
+        </activity>
+
+        <activity
+            android:name=".QuestHead219"
+            android:exported="true"
+            android:label="QuestHead 21:9"
+            android:screenOrientation="landscape"
+            android:documentLaunchMode="always"
+            android:resizeableActivity="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.oculus.intent.category.2D" />
+            </intent-filter>
+            <layout
+                android:defaultWidth="1264dp"
+                android:defaultHeight="542dp"
+                android:minWidth="640dp"
+                android:minHeight="274dp" />
+        </activity>
+
+        <activity
+            android:name=".QuestHead329"
+            android:exported="true"
+            android:label="QuestHead 32:9"
+            android:screenOrientation="landscape"
+            android:documentLaunchMode="always"
+            android:resizeableActivity="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.oculus.intent.category.2D" />
+            </intent-filter>
+            <layout
+                android:defaultWidth="1280dp"
+                android:defaultHeight="360dp"
+                android:minWidth="720dp"
+                android:minHeight="203dp" />
         </activity>
     </application>
 </manifest>
