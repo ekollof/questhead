@@ -15,7 +15,10 @@
         <activity
             android:name=".QuestHeadActivity"
             android:exported="true"
-            android:screenOrientation="landscape">
+            android:screenOrientation="landscape"
+            android:documentLaunchMode="always"
+            android:resizeableActivity="true"
+            android:taskAffinity="">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

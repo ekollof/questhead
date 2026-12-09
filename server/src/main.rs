@@ -9,7 +9,7 @@
 //! Why a temp file for wf-recorder: 0.6.0 emits ZERO bytes to any stdout pipe
 //! (verified 2026-12-09), but appends fine to a seekable file.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -240,6 +240,53 @@ fn query_output(name: &str) -> Option<Geometry> {
 }
 
 // ---- outputs ----------------------------------------------------------------
+
+/// Which output each live session is streaming, so a second panel gets its own
+/// screen instead of silently mirroring the first one.
+#[derive(Default)]
+struct Shared {
+    active: std::sync::Mutex<HashMap<String, u32>>,
+}
+
+impl Shared {
+    fn claim(&self, name: &str) {
+        *self.active.lock().unwrap().entry(name.to_string()).or_insert(0) += 1;
+    }
+
+    fn release(&self, name: &str) {
+        let mut a = self.active.lock().unwrap();
+        if let Some(v) = a.get_mut(name) {
+            *v = v.saturating_sub(1);
+            if *v == 0 {
+                a.remove(name);
+            }
+        }
+    }
+
+    fn busy(&self, name: &str) -> bool {
+        self.active.lock().unwrap().get(name).copied().unwrap_or(0) > 0
+    }
+
+    /// Prefer the requested output; if another panel already has it, hand this
+    /// panel a free virtual screen, creating one if none is free.
+    async fn pick(&self, wanted: &str, width: u32, height: u32) -> String {
+        if !self.busy(wanted) {
+            return wanted.to_string();
+        }
+        let outs = read_monitors().await;
+        for o in outs.iter().filter(|o| o.is_virtual()) {
+            if !self.busy(&o.name) {
+                log(format!("{wanted} is in use, giving this panel {}", o.name));
+                return o.name.clone();
+            }
+        }
+        if let Some(name) = create_headless(width, height).await {
+            log(format!("{wanted} is in use, spawned {name} for this panel"));
+            return name;
+        }
+        wanted.to_string()
+    }
+}
 
 #[derive(Clone)]
 struct OutputInfo {
@@ -1158,7 +1205,7 @@ impl<'a> Streamer<'a> {
     }
 }
 
-async fn handle_client(stream: TcpStream, args: Arc<Args>) {
+async fn handle_client(stream: TcpStream, args: Arc<Args>, shared: Arc<Shared>) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -1214,11 +1261,22 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
     };
 
     // --- geometry ---
-    let geom = if args.test { None } else { query_output(&args.output) };
+    // A second panel asking for the same screen gets its own instead.
+    let wants_output = hello
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&args.output)
+        .to_string();
+    let start_output = if args.test {
+        wants_output.clone()
+    } else {
+        shared.pick(&wants_output, args.width, args.height).await
+    };
+    let geom = if args.test { None } else { query_output(&start_output) };
     let (width, height) = match geom {
         // The output's real mode wins: the client's request is only a hint.
         Some(g) => {
-            log(format!("output {} real mode: {}x{} @{}x", args.output, g.width, g.height, g.scale));
+            log(format!("output {} real mode: {}x{} @{}x", start_output, g.width, g.height, g.scale));
             (g.width, g.height)
         }
         None => (
@@ -1248,7 +1306,8 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Ev>(64);
-    let mut current = args.output.clone();
+    let mut current = start_output;
+    shared.claim(&current);
     let mut generation = 1u64;
     let cmdline = build_capture(&args, codec, width, height, &current);
     log(format!("capture: {}", cmdline.join(" ")));
@@ -1320,7 +1379,9 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
                             log(format!("select: no such output {name}"));
                         } else if name != current {
                             cap.shutdown().await;
+                            shared.release(&current);
                             current = name.clone();
+                            shared.claim(&current);
                             let g = query_output(&current);
                             let (w, h) = g.map(|g| (g.width, g.height)).unwrap_or((width, height));
                             log(format!("switch to {current} ({w}x{h})"));
@@ -1352,7 +1413,9 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
                             log(format!("created {name}"));
                             // Switch to it as well: that is what the user asked for.
                             cap.shutdown().await;
+                            shared.release(&current);
                             current = name.clone();
+                            shared.claim(&current);
                             let g = query_output(&current);
                             let (gw, gh) = g.map(|g| (g.width, g.height)).unwrap_or((w, h));
                             *geom_shared.lock().unwrap() = g;
@@ -1413,17 +1476,19 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
         let _ = send_msg(&mut wr, T_ERROR, format!("encoder failed: {}", tail.join(" | ")).as_bytes())
             .await;
     }
+    shared.release(&current);
     cap.shutdown().await;
 }
 
 // ---- main -------------------------------------------------------------------
 
-async fn serve_on(listener: TcpListener, args: Arc<Args>) {
+async fn serve_on(listener: TcpListener, args: Arc<Args>, shared: Arc<Shared>) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let a = args.clone();
-                tokio::spawn(async move { handle_client(stream, a).await });
+                let s = shared.clone();
+                tokio::spawn(async move { handle_client(stream, a, s).await });
             }
             Err(e) => {
                 log(format!("accept error: {e}"));
@@ -1462,6 +1527,7 @@ async fn main() {
     ));
 
     let mut listeners = Vec::new();
+    let shared: Arc<Shared> = Arc::new(Shared::default());
     if let Ok(l) = TcpListener::bind(("::", args.port)).await {
         listeners.push(l);
     }
@@ -1480,7 +1546,8 @@ async fn main() {
 
     for l in listeners {
         let a = args.clone();
-        tokio::spawn(serve_on(l, a));
+        let s = shared.clone();
+        tokio::spawn(serve_on(l, a, s));
     }
 
     let _ = tokio::signal::ctrl_c().await;
