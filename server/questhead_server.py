@@ -54,6 +54,19 @@ def have(cmd: str) -> bool:
     return shutil.which(cmd) is not None
 
 
+def query_output_size(name: str) -> tuple[int, int] | None:
+    """Real mode/px of a Hyprland output (HEADLESS-* included)."""
+    try:
+        out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
+                             text=True, timeout=5).stdout
+        for m in json.loads(out):
+            if m.get("name") == name:
+                return int(m["width"]), int(m["height"])
+    except Exception as e:
+        log("hyprctl query failed:", e)
+    return None
+
+
 def ffmpeg_encoders() -> list[str]:
     if not have("ffmpeg"):
         return []
@@ -223,6 +236,15 @@ async def handle_client(reader, writer, args):
         return
     width = int(hello.get("width", args.width))
     height = int(hello.get("height", args.height))
+    if not args.test:
+        # Real capture: the output's actual mode wins. The client's request
+        # is a hint; telling MediaCodec the wrong size = black/garbage.
+        # (2026-12-09: `hyprctl keyword monitor` is a no-op on Hyprland 0.57
+        # Lua provider, so HEADLESS stays at its created 1920x1080.)
+        real = query_output_size(args.output)
+        if real:
+            width, height = real
+            log(f"output {args.output} real mode: {width}x{height}")
     log(f"negotiated {pick} {width}x{height} for {peer} (client={hello.get('panel')})")
     write_msg(writer, T_CONFIG, json.dumps(
         {"codec": pick, "width": width, "height": height,

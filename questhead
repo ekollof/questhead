@@ -115,6 +115,12 @@ cmd_serve() {
   local extra=()
   while [[ $# -gt 0 ]]; do extra+=("$1"); shift; done
   have avahi-publish-service || die "need avahi (avahi-publish-service)"
+  # default --output to the recorded HEADLESS from `virtual-on`
+  local has_output=0 a
+  for a in "${extra[@]}"; do [[ "$a" == "--output" ]] && has_output=1; done
+  if (( ! has_output )) && [[ -f "$STATE_DIR/headless" ]]; then
+    extra+=(--output "$(cat "$STATE_DIR/headless")")
+  fi
   local ip name hid log
   ip=$(host_ip); name="$(hostname)-omarchy"; hid=$(host_id)
   log="$LOG_DIR/serve-$(date +%Y%m%d-%H%M%S).log"
