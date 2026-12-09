@@ -17,6 +17,17 @@ CLI="${QUESTHEAD_CLI:-$(command -v questhead || echo "$HOME/Work/questhead/quest
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 log() { printf '%s %s\n' "$(date -Is 2>/dev/null || true)" "$*" >> "$STATE_DIR/plugin.log" 2>/dev/null || true; }
 
+# omakit's Run starts us with a closed environment (PATH, HOME, LANG,
+# XDG_RUNTIME_DIR). hyprctl also needs the compositor instance, so recover it
+# from the runtime dir when it was not passed through.
+if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [[ -d "$runtime/hypr" ]]; then
+    sig=$(find "$runtime/hypr" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | head -1)
+    [[ -n "$sig" ]] && export HYPRLAND_INSTANCE_SIGNATURE="$sig"
+  fi
+fi
+
 die() {
   log "ERROR $*"
   printf '{"error":"%s"}\n' "$1"
@@ -204,11 +215,22 @@ case "${1:-status}" in
     case "$action" in
       on)
         mode="${3:-1920x1080@60}"
-        [[ "$mode" =~ ^[0-9]{3,4}x[0-9]{3,4}@[0-9]{2,3}$ ]] || die "bad mode"
+        [[ "$mode" =~ ^([0-9]{3,4})x([0-9]{3,4})@[0-9]{2,3}$ ]] || die "bad mode"
+        w="${BASH_REMATCH[1]}"
+        h="${BASH_REMATCH[2]}"
         log "screen on $mode via $CLI"
-        if ! out=$("$CLI" virtual-on --mode "$mode" 2>&1); then
-          log "virtual-on failed: $out"
-          die "virtual-on failed"
+        # Prefer the running server: it creates the screen and remembers it.
+        if ctl "{\"cmd\":\"spawn\",\"width\":$w,\"height\":$h}" >/dev/null 2>&1; then
+          log "screen on $mode via control socket"
+          status
+          exit 0
+        fi
+        rc=0
+        out=$("$CLI" virtual-on --mode "$mode" 2>&1) || rc=$?
+        if (( rc != 0 )); then
+          log "virtual-on rc=$rc out=[$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)]"
+          log "env=[$(env | sort | tr '\n' ' ' | cut -c1-400)]"
+          die "virtual-on failed (rc $rc)"
         fi
         log "screen on ok: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
         ;;

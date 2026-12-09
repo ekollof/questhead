@@ -1819,6 +1819,21 @@ async fn control_reply(line: &str, live: &Live, shared: &Shared) -> Value {
                 "sessions": shared.count(),
             })
         }
+        "spawn" => {
+            let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(1920) as u32;
+            let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(1080) as u32;
+            if !(320..=7680).contains(&w) || !(200..=4320).contains(&h) {
+                return json!({"ok": false, "error": "bad size"});
+            }
+            match create_headless(w, h).await {
+                Some(name) => {
+                    remember_output(&name);
+                    log(format!("control: spawned {name} ({w}x{h})"));
+                    json!({"ok": true, "screen": name, "width": w, "height": h})
+                }
+                None => json!({"ok": false, "error": "could not create screen"}),
+            }
+        }
         other => json!({"ok": false, "error": format!("unknown command: {other}")}),
     }
 }
