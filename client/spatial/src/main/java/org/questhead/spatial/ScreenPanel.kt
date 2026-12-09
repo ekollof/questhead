@@ -7,12 +7,16 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.util.Log
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -58,6 +62,9 @@ class ScreenPanel(
     @Volatile private var outputStream: DataOutputStream? = null
     @Volatile private var running = true
 
+    /** Reports the negotiated stream settings so the control panel can show them. */
+    var onStreamInfo: ((Proto.StreamInfo) -> Unit)? = null
+
     private var decoder: MediaCodec? = null
     private var codec = "h264"
     private var videoW = 1920
@@ -67,10 +74,12 @@ class ScreenPanel(
     private var downAt = 0L
     private var downX = 0f
     private var downY = 0f
+    private val heldMods = LinkedHashSet<Int>()
 
     init {
         addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(buildChips(), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         surface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 startDecoderIfReady()
@@ -92,6 +101,81 @@ class ScreenPanel(
 
     fun start() {
         thread(name = "qh-panel-$output") { session() }
+    }
+
+    // ---- UI --------------------------------------------------------------
+
+    /** Shortcut strip: the keys a desktop needs and a ray pointer cannot give. */
+    private fun buildChips(): View {
+        val strip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0x99000000.toInt())
+            setPadding(8, 4, 8, 4)
+        }
+
+        fun chip(label: String, onClick: () -> Unit) {
+            strip.addView(Button(context).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(18, 4, 18, 4)
+                setOnClickListener { onClick() }
+            })
+        }
+
+        chip("Esc") { keyTap(K_ESC) }
+        chip("Tab") { keyTap(K_TAB) }
+        chip("⏎") { keyTap(K_ENTER) }
+        chip("←") { keyTap(K_LEFT) }
+        chip("↑") { keyTap(K_UP) }
+        chip("↓") { keyTap(K_DOWN) }
+        chip("→") { keyTap(K_RIGHT) }
+        chip("L") { click(1) }
+        chip("M") { click(2) }
+        chip("R") { click(3) }
+
+        for ((label, code) in listOf("Ctrl" to K_CTRL, "Alt" to K_ALT,
+                                     "Super" to K_SUPER, "Shift" to K_SHIFT)) {
+            strip.addView(Button(context).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                alpha = 0.45f
+                setPadding(18, 4, 18, 4)
+                setOnClickListener {
+                    if (!heldMods.remove(code)) heldMods.add(code)
+                    alpha = if (heldMods.contains(code)) 1f else 0.45f
+                }
+            })
+        }
+
+        return HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(strip)
+        }
+    }
+
+    private fun click(buttonIndex: Int) {
+        sendWithMods {
+            button(buttonIndex, true)
+            button(buttonIndex, false)
+        }
+    }
+
+    /** Hold the latched modifiers around one action, then release them. */
+    private fun sendWithMods(action: () -> Unit) {
+        val mods = heldMods.toList()
+        for (m in mods) keyRaw(m, true)
+        try {
+            action()
+        } finally {
+            for (m in mods.reversed()) keyRaw(m, false)
+        }
     }
 
     fun stop() {
@@ -134,6 +218,7 @@ class ScreenPanel(
                         videoW = cfg.optInt("width", videoW)
                         videoH = cfg.optInt("height", videoH)
                         Log.i(TAG, "$output config $cfg")
+                        onStreamInfo?.invoke(Proto.parseStreamInfo(cfg))
                         post { startDecoderIfReady() }
                     }
 
@@ -240,11 +325,17 @@ class ScreenPanel(
         }
     }
 
-    private fun keyTap(code: Int) {
+    private fun keyRaw(code: Int, down: Boolean) {
         try {
-            send(Proto.T_INPUT, JSONObject().put("t", "key").put("code", code).put("down", true))
-            send(Proto.T_INPUT, JSONObject().put("t", "key").put("code", code).put("down", false))
+            send(Proto.T_INPUT, JSONObject().put("t", "key").put("code", code).put("down", down))
         } catch (_: Exception) {
+        }
+    }
+
+    private fun keyTap(code: Int) {
+        sendWithMods {
+            keyRaw(code, true)
+            keyRaw(code, false)
         }
     }
 
@@ -327,7 +418,12 @@ class ScreenPanel(
         }
         val evdev = evdevFor(code)
         if (evdev > 0) {
-            if (down) keyTap(evdev)
+            if (down) {
+                sendWithMods {
+                    keyRaw(evdev, true)
+                    keyRaw(evdev, false)
+                }
+            }
             return true
         }
         return super.dispatchKeyEvent(e)

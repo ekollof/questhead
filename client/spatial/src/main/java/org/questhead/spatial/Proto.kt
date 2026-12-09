@@ -64,6 +64,23 @@ object Proto {
         val aspect: Double get() = if (height > 0) width.toDouble() / height else 16.0 / 9.0
     }
 
+    /** Live stream settings, as reported in the server's config message. */
+    data class StreamInfo(
+        val codec: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Int,
+    )
+
+    fun parseStreamInfo(json: JSONObject) = StreamInfo(
+        codec = json.optString("codec", "h264"),
+        width = json.optInt("width", 0),
+        height = json.optInt("height", 0),
+        fps = json.optInt("fps", 0),
+        bitrate = json.optInt("bitrate", 0),
+    )
+
     fun parseOutputs(json: String): Pair<List<Output>, String> {
         val obj = JSONObject(json)
         val arr = obj.optJSONArray("outputs") ?: return emptyList<Output>() to ""
