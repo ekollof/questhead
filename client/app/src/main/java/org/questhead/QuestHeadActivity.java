@@ -15,6 +15,7 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
@@ -526,6 +527,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         int kc = e.getKeyCode();
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
 
+        if (isGamepadButton(kc)) {
+            handleGamepadButton(kc, down);
+            return true;
+        }
+
         // A bare modifier is NEVER forwarded: only its effect on the next
         // action matters, and forwarding it risks a stuck key on the host.
         if (isModifierKey(kc)) {
@@ -639,6 +645,116 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         sendInput(btn(button, true));
         sendInput(btn(button, false));
         Log.i(TAG, "click button " + button);
+    }
+
+    static boolean isGamepadButton(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_BUTTON_X:
+            case KeyEvent.KEYCODE_BUTTON_Y:
+            case KeyEvent.KEYCODE_BUTTON_L1:
+            case KeyEvent.KEYCODE_BUTTON_R1:
+            case KeyEvent.KEYCODE_BUTTON_THUMBL:
+            case KeyEvent.KEYCODE_BUTTON_THUMBR:
+            case KeyEvent.KEYCODE_BUTTON_START:
+            case KeyEvent.KEYCODE_BUTTON_SELECT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Quest Touch controller buttons. There is no physical right/middle mouse
+     * button, so the controller stands in for them:
+     *   A / R1 / right trigger  -> left click
+     *   B / L1 / left trigger   -> right click
+     *   Y                       -> middle click
+     *   X                       -> Escape
+     *   Start                   -> Super (host launcher)
+     *   Select                  -> Alt+Tab
+     */
+    void handleGamepadButton(int keyCode, boolean down) {
+        if (!down) return;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_BUTTON_R1:
+            case KeyEvent.KEYCODE_BUTTON_THUMBR:
+                clickAt(1);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_BUTTON_L1:
+            case KeyEvent.KEYCODE_BUTTON_THUMBL:
+                clickAt(3);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_Y:
+                clickAt(2);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_X:
+                sendKey(K_ESC);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_START:
+                sendChord(K_SUPER, false, false, false, false);
+                break;
+            case KeyEvent.KEYCODE_BUTTON_SELECT:
+                sendChord(K_TAB, false, true, false, false);
+                break;
+            default:
+                break;
+        }
+        Log.i(TAG, "gamepad button " + keyCode);
+    }
+
+    // Trigger edge detection: press past 0.6, release below 0.3 (hysteresis so
+    // a resting finger doesn't chatter).
+    boolean lTriggerHeld, rTriggerHeld;
+    float scrollAccum;
+
+    /**
+     * Trigger and thumbstick input. Triggers act as mouse buttons; the
+     * thumbstick scrolls, picking whichever stick axis is actually moving
+     * (Quest maps the two controllers differently).
+     */
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
+        int src = e.getSource();
+        boolean pad = (src & InputDevice.SOURCE_JOYSTICK) != 0
+                || (src & InputDevice.SOURCE_GAMEPAD) != 0;
+        if (!pad) return super.dispatchGenericMotionEvent(e);
+
+        float rt = Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                e.getAxisValue(MotionEvent.AXIS_BRAKE));
+        float lt = Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                e.getAxisValue(MotionEvent.AXIS_GAS));
+        if (!rTriggerHeld && rt > 0.6f) {
+            rTriggerHeld = true;
+            clickAt(1);
+        } else if (rTriggerHeld && rt < 0.3f) {
+            rTriggerHeld = false;
+        }
+        if (!lTriggerHeld && lt > 0.6f) {
+            lTriggerHeld = true;
+            clickAt(3);
+        } else if (lTriggerHeld && lt < 0.3f) {
+            lTriggerHeld = false;
+        }
+
+        float stick = 0f;
+        for (int axis : new int[]{MotionEvent.AXIS_Y, MotionEvent.AXIS_RY,
+                MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ}) {
+            float v = e.getAxisValue(axis);
+            if (Math.abs(v) > Math.abs(stick)) stick = v;
+        }
+        if (Math.abs(stick) > 0.35f) {
+            scrollAccum += stick * 60f;
+            if (Math.abs(scrollAccum) >= 60f) {
+                sendInput(scroll(scrollAccum > 0 ? -120f : 120f));
+                scrollAccum = 0f;
+            }
+        } else {
+            scrollAccum = 0f;
+        }
+        return true;
     }
 
     void sendKey(int code) {        sendWithMods(() -> {
@@ -949,6 +1065,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
     JSONObject text(String s) {
         try { return new JSONObject().put("t", "text").put("s", s); }
+        catch (Exception e) { return new JSONObject(); }
+    }
+
+    JSONObject scroll(float dy) {
+        try { return new JSONObject().put("t", "scroll").put("dy", (double) dy); }
         catch (Exception e) { return new JSONObject(); }
     }
 
