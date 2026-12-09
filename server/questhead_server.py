@@ -102,11 +102,15 @@ def write_msg(writer: asyncio.StreamWriter, t: int, payload: bytes = b""):
 
 
 def build_capture_cmd(args, codec: str, width: int, height: int, fps: int, bitrate_mbps: int):
-    """Return (argv writing raw Annex-B video to stdout, codec).
+    """Return (argv, codec, path_or_None for tailing).
 
-    Raw Annex-B (ffmpeg `-f h264/hevc`, wf-recorder `--muxer=h264/hevc`) is
-    what Quest MediaCodec decodes directly — no container demux needed.
+    Test mode streams ffmpeg stdout (pipes work). Real mode (wf-recorder)
+    writes to a per-session temp FILE: wf-recorder 0.6.0 emits zero bytes to
+    any stdout pipe (verified 2026-12-09, h264 + mpegts muxers), but appends
+    fine to a seekable file — the server tails it. Format stays raw Annex-B
+    either way, so the client is unaffected. File is unlinked on session end.
     """
+    import tempfile
     br = f"{bitrate_mbps}M"
     if args.test:
         filt = f"testsrc=size={width}x{height}:rate={fps}"
@@ -115,25 +119,28 @@ def build_capture_cmd(args, codec: str, width: int, height: int, fps: int, bitra
                      "-f", "lavfi", "-i", filt,
                      "-c:v", "libx265", "-b:v", br, "-maxrate", br, "-bufsize", br,
                      "-x265-params", "keyint=60:min-keyint=60:repeat-headers=1",
-                     "-f", "hevc", "-"], "hevc")
+                     "-f", "hevc", "-"], "hevc", None)
         return (["ffmpeg", "-hide_banner", "-loglevel", "error",
                  "-f", "lavfi", "-i", filt,
                  "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
                  "-b:v", br, "-maxrate", br, "-bufsize", br,
                  "-g", "60", "-bf", "0", "-pix_fmt", "yuv420p",
-                 "-f", "h264", "-"], "h264")
+                 "-f", "h264", "-"], "h264", None)
     # real capture via wf-recorder (wlr-screencopy, no portal dialog).
     # Raw Annex-B muxer keeps the client dependency-free (MediaCodec direct).
-    out = args.output  # e.g. HEADLESS-1
+    out = args.output  # e.g. HEADLESS-2
+    fd, path = tempfile.mkstemp(prefix="questhead-", suffix=".h264",
+                                dir=STATE_DIR)
+    os.close(fd)
     if codec == "hevc" and args.encoder in ("auto", "vaapi"):
         return (["wf-recorder", "-o", out, "-c", "hevc_vaapi", "-d", "/dev/dri/renderD128",
-                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "hevc", "-f", "-"], "hevc")
+                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "hevc", "-f", path], "hevc", path)
     if args.encoder in ("auto", "vaapi"):
         return (["wf-recorder", "-o", out, "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
-                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", "-"], "h264")
+                 "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", path], "h264", path)
     return (["wf-recorder", "-o", out, "-c", "libx264",
              "-p", "preset=veryfast", "-p", "tune=zerolatency", "-p", "g=60", "-p", "bf=0",
-             "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", "-"], "h264")
+             "-r", str(fps), "-p", f"b={bitrate_mbps}M", "--muxer", "h264", "-f", path], "h264", path)
 
 
 def is_keyframe_annexb(chunk: bytes, codec: str) -> bool:
@@ -251,7 +258,7 @@ async def handle_client(reader, writer, args):
          "fps": args.fps, "bitrate": args.bitrate_mbps}).encode())
     await writer.drain()
 
-    cmd, actual = build_capture_cmd(args, pick, width, height, args.fps, args.bitrate_mbps)
+    cmd, actual, cap_path = build_capture_cmd(args, pick, width, height, args.fps, args.bitrate_mbps)
     log("capture:", " ".join(cmd))
     try:
         from collections import deque
@@ -265,8 +272,13 @@ async def handle_client(reader, writer, args):
                     return
                 err_tail.append(line.decode(errors="replace").rstrip())
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        if cap_path:
+            # file mode (wf-recorder): tail the growing Annex-B file.
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         err_task = asyncio.create_task(drain_stderr())
     except FileNotFoundError as e:
         write_msg(writer, T_ERROR, f"missing backend: {e}".encode())
@@ -276,12 +288,24 @@ async def handle_client(reader, writer, args):
     input_task = asyncio.create_task(input_loop(reader, args.output))
     pts0 = time.monotonic()
     keyframes = frames = dropped = 0
+    cap_file = open(cap_path, "rb") if cap_path else None
+    async def read_chunk() -> bytes:
+        if cap_file is None:
+            assert proc.stdout is not None
+            return await proc.stdout.read(64 * 1024)
+        while True:
+            data = cap_file.read(64 * 1024)
+            if data:
+                return data
+            if proc.returncode is not None:
+                return b""
+            await asyncio.sleep(0.02)
     try:
         while True:
-            # Raw Annex-B from ffmpeg/wf-recorder stdout. Chunk boundaries
-            # are arbitrary — MediaCodec reassembles access units, and the
-            # client splits on start codes. Forward as-is.
-            chunk = await proc.stdout.read(64 * 1024)
+            # Raw Annex-B from ffmpeg stdout or wf-recorder's tailed file.
+            # Chunk boundaries are arbitrary — MediaCodec reassembles access
+            # units. Forward as-is.
+            chunk = await read_chunk()
             if not chunk:
                 break
             is_key = is_keyframe_annexb(chunk, actual) or frames == 0
@@ -324,10 +348,20 @@ async def handle_client(reader, writer, args):
                 pass
         input_task.cancel()
         err_task.cancel()
+        if cap_file is not None:
+            try:
+                cap_file.close()
+            except Exception:
+                pass
         try:
             proc.terminate()
         except ProcessLookupError:
             pass
+        if cap_path:
+            try:
+                os.unlink(cap_path)
+            except Exception:
+                pass
         writer.close()
 
 
