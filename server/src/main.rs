@@ -350,10 +350,14 @@ async fn remove_output(name: &str) -> bool {
 
 /// Events flowing into the session loop. Chunks and control commands share one
 /// channel so the loop can swap capture sources without borrowing gymnastics.
+///
+/// Chunks carry the capture generation: shutting a source down makes its reader
+/// task emit a final Eof, and without the tag that stale Eof would end the
+/// session right after a successful screen switch.
 enum Ev {
-    Chunk(Vec<u8>),
+    Chunk(u64, Vec<u8>),
     Cmd(Cmd),
-    Eof,
+    Eof(u64),
 }
 
 enum Cmd {
@@ -471,6 +475,7 @@ fn build_capture(
 async fn spawn_capture(
     cmdline: &[String],
     tx: tokio::sync::mpsc::Sender<Ev>,
+    generation: u64,
 ) -> std::io::Result<Capture> {
     let mut c = Command::new(&cmdline[0]);
     c.args(&cmdline[1..]);
@@ -517,13 +522,13 @@ async fn spawn_capture(
                 match out.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx.send(Ev::Chunk(buf[..n].to_vec())).await.is_err() {
+                        if tx.send(Ev::Chunk(generation, buf[..n].to_vec())).await.is_err() {
                             return;
                         }
                     }
                 }
             }
-            let _ = tx.send(Ev::Eof).await;
+            let _ = tx.send(Ev::Eof(generation)).await;
         });
     }
 
@@ -1244,9 +1249,10 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Ev>(64);
     let mut current = args.output.clone();
+    let mut generation = 1u64;
     let cmdline = build_capture(&args, codec, width, height, &current);
     log(format!("capture: {}", cmdline.join(" ")));
-    let mut cap = match spawn_capture(&cmdline, tx.clone()).await {
+    let mut cap = match spawn_capture(&cmdline, tx.clone(), generation).await {
         Ok(c) => c,
         Err(e) => {
             log(format!("capture failed to start: {e}"));
@@ -1287,11 +1293,20 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
             break;
         }
         match rx.recv().await {
-            None | Some(Ev::Eof) => {
-                log("capture ended");
+            None => {
+                log("session channel closed");
                 break;
             }
-            Some(Ev::Chunk(chunk)) => {
+            Some(Ev::Eof(g)) => {
+                if g == generation {
+                    log("capture ended");
+                    break;
+                }
+            }
+            Some(Ev::Chunk(g, chunk)) => {
+                if g != generation {
+                    continue; // leftovers from a capture we already replaced
+                }
                 if !st.emit(splitter.push(&chunk)).await {
                     break;
                 }
@@ -1320,8 +1335,9 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
                                 break;
                             }
                             let cmdline = build_capture(&args, codec, w, h, &current);
+                            generation += 1;
                             log(format!("capture: {}", cmdline.join(" ")));
-                            match spawn_capture(&cmdline, tx.clone()).await {
+                            match spawn_capture(&cmdline, tx.clone(), generation).await {
                                 Ok(c) => cap = c,
                                 Err(e) => {
                                     log(format!("capture failed: {e}"));
@@ -1345,8 +1361,9 @@ async fn handle_client(stream: TcpStream, args: Arc<Args>) {
                             st.need_key = true;
                             let _ = send_msg(st.wr, T_CONFIG, cfg_json(gw, gh).as_bytes()).await;
                             let cmdline = build_capture(&args, codec, gw, gh, &current);
+                            generation += 1;
                             log(format!("capture: {}", cmdline.join(" ")));
-                            if let Ok(c) = spawn_capture(&cmdline, tx.clone()).await {
+                            if let Ok(c) = spawn_capture(&cmdline, tx.clone(), generation).await {
                                 cap = c;
                             }
                         } else {
