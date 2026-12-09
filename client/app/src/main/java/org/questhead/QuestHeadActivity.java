@@ -86,6 +86,7 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
     FrameLayout keyBar;
     LinearLayout drawer;
     LinearLayout drawerScreens;
+    TextView drawerHint;
     Button menuButton;
     boolean drawerOpen;
     String currentOutput = "";
@@ -161,6 +162,8 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         private double aspect = 16.0 / 9.0;
         private int lastW = -1;
         private int lastH = -1;
+        /** Human-readable mismatch hint, shown in the drawer. */
+        static volatile String hint = null;
 
         AspectFrame(Context c) {
             super(c);
@@ -187,6 +190,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                     nw = w;                       // letterbox
                     nh = (int) Math.round(w / aspect);
                 }
+                double mismatch = Math.abs(boxAspect - aspect) / aspect;
+                hint = mismatch > 0.06
+                        ? String.format("window %.2f:1 · video %.2f:1 — resize the panel to fit",
+                                boxAspect, aspect)
+                        : null;
                 if (nw != lastW || nh != lastH) {
                     lastW = nw;
                     lastH = nh;
@@ -485,6 +493,13 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         title.setPadding(0, 0, 0, 10);
         drawer.addView(title);
 
+        drawerHint = new TextView(this);
+        drawerHint.setTextSize(11f);
+        drawerHint.setAlpha(0.75f);
+        drawerHint.setPadding(0, 0, 0, 10);
+        drawerHint.setVisibility(View.GONE);
+        drawer.addView(drawerHint);
+
         ScrollView sc = new ScrollView(this);
         drawerScreens = new LinearLayout(this);
         drawerScreens.setOrientation(LinearLayout.VERTICAL);
@@ -529,6 +544,11 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
                 : (int) (getResources().getDisplayMetrics().widthPixels * 0.46f);
         if (!drawerOpen) {
             drawerOpen = true;
+            if (drawerHint != null) {
+                String h = AspectFrame.hint;
+                drawerHint.setText(h == null ? "" : h);
+                drawerHint.setVisibility(h == null ? View.GONE : View.VISIBLE);
+            }
             drawer.setVisibility(View.VISIBLE);
             drawer.animate().translationX(0f).setDuration(160).start();
             requestOutputs();
