@@ -20,8 +20,10 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
             <layout
-                android:defaultWidth="1024dp"
-                android:defaultHeight="640dp" />
+                android:defaultWidth="560dp"
+                android:defaultHeight="760dp"
+                android:minWidth="380dp"
+                android:minHeight="420dp" />
         </activity>
     </application>
 </manifest>

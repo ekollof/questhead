@@ -83,48 +83,42 @@ class MainActivity : ComponentActivity() {
         setContent {
             SpatialScene(theme = { content -> MaterialTheme { content() } }) {
                 Surface(color = Color(0xFF12121A)) {
-                    HostPicker(
-                        hosts = hosts,
-                        connected = connected,
-                        message = message,
-                        onConnect = { connect(it) },
-                    )
+                    val host = connected
+                    if (host == null) {
+                        HostPicker(
+                            hosts = hosts,
+                            message = message,
+                            onConnect = { connect(it) },
+                        )
+                    } else {
+                        // The main window is the control panel: one fewer window
+                        // to collide with, and it is the one window the shell
+                        // always places in front of the user.
+                        ControlPanel(
+                            host = host,
+                            outputs = outputs,
+                            open = open,
+                            info = info,
+                            busy = busy,
+                            message = message,
+                            onToggle = { name ->
+                                if (open.contains(name)) open.remove(name) else open.add(name)
+                            },
+                            onSpawn = { w, h -> spawn(w, h) },
+                            onRemove = { name -> remove(name) },
+                            onRefresh = { refreshOutputs() },
+                            onDisconnect = {
+                                connected = null
+                                open.clear()
+                                outputs.clear()
+                                info = null
+                            },
+                        )
+                    }
                 }
 
                 val host = connected
                 if (host != null) {
-                    // Anchored windows: without an anchor every child window is
-                    // placed at the same default spot and they stack on each
-                    // other. Control to the right, screens to the left.
-                    SpatialWindow(
-                        key = "control",
-                        modifier = WindowModifier.size(440.dp, 660.dp)
-                            .anchor(WindowAnchor.End),
-                    ) {
-                        Surface(color = Color(0xFF16161F)) {
-                            ControlPanel(
-                                host = host,
-                                outputs = outputs,
-                                open = open,
-                                info = info,
-                                busy = busy,
-                                message = message,
-                                onToggle = { name ->
-                                    if (open.contains(name)) open.remove(name) else open.add(name)
-                                },
-                                onSpawn = { w, h -> spawn(w, h) },
-                                onRemove = { name -> remove(name) },
-                                onRefresh = { refreshOutputs() },
-                                onDisconnect = {
-                                    connected = null
-                                    open.clear()
-                                    outputs.clear()
-                                    info = null
-                                },
-                            )
-                        }
-                    }
-
                     for (name in open.toList()) {
                         val out = outputs.firstOrNull { it.name == name } ?: continue
                         // 1024dp wide, height from the real aspect: this is the
@@ -136,7 +130,13 @@ class MainActivity : ComponentActivity() {
                             key = "screen-$name",
                             modifier = WindowModifier.size(widthDp.dp, heightDp.dp)
                                 .anchor(WindowAnchor.Start)
-                                .offset(0.dp, (index * 56).dp),
+                                // Start aligns edges, it does not place beside:
+                                // shift left by the window width so the screen
+                                // clears the control panel, and cascade down.
+                                .offset(
+                                    -(widthDp + 80).dp,
+                                    (index * (heightDp + 80)).dp,
+                                ),
                         ) {
                             ScreenWindow(host.address, host.port, name, ::onStreamInfo)
                         }
@@ -320,7 +320,6 @@ private data class Host(val name: String, val address: String, val port: Int)
 @Composable
 private fun HostPicker(
     hosts: List<Host>,
-    connected: Host?,
     message: String,
     onConnect: (Host) -> Unit,
 ) {
@@ -329,22 +328,6 @@ private fun HostPicker(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("QuestHead", fontSize = 34.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-
-        if (connected != null) {
-            // Once connected this window stops being a picker and becomes a
-            // short status card, so the scene is not dominated by a dead list.
-            Text(connected.name, fontSize = 16.sp, color = Color(0xFF9EE36A))
-            Text(
-                "Screens open to the left; the Screens panel on the right adds, removes and spawns them.",
-                fontSize = 14.sp,
-                color = Color(0xFFB9B9C6),
-            )
-            if (message.isNotEmpty()) {
-                Text(message, fontSize = 13.sp, color = Color(0xFFFFB86B))
-            }
-            return@Column
-        }
-
         Text(
             "Mirror your Omarchy screens. Each screen opens as its own window, shaped to that screen.",
             fontSize = 15.sp,
