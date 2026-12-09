@@ -509,9 +509,12 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
 
         LinearLayout spawn = new LinearLayout(this);
         spawn.setOrientation(LinearLayout.HORIZONTAL);
-        spawn.addView(drawerAction("+720p", v -> spawnOutput(1280, 720)));
-        spawn.addView(drawerAction("+1080p", v -> spawnOutput(1920, 1080)));
-        spawn.addView(drawerAction("+1440p", v -> spawnOutput(2560, 1440)));
+        // Same shapes Meta's built-in Virtual Display offers (3:4, 16:9,
+        // 21:9, 32:9), created at 1080-class height.
+        spawn.addView(drawerAction("+16:9", v -> spawnOutput(1920, 1080)));
+        spawn.addView(drawerAction("+21:9", v -> spawnOutput(2560, 1080)));
+        spawn.addView(drawerAction("+32:9", v -> spawnOutput(3840, 1080)));
+        spawn.addView(drawerAction("+3:4", v -> spawnOutput(1080, 1440)));
         drawer.addView(spawn);
         drawer.addView(drawerAction("+ Fit window", v -> spawnOutputForWindow()));
         drawer.addView(drawerAction("+ New window", v -> newWindow()));
