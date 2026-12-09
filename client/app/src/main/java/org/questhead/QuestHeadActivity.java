@@ -388,43 +388,90 @@ public class QuestHeadActivity extends Activity implements SurfaceHolder.Callbac
         if (keys <= 5 || keys % 25 == 0) Log.i(TAG, "key #" + keys + " " + s);
     }
 
+    static boolean isModifierKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT:
+            case KeyEvent.KEYCODE_CTRL_LEFT:
+            case KeyEvent.KEYCODE_CTRL_RIGHT:
+            case KeyEvent.KEYCODE_ALT_LEFT:
+            case KeyEvent.KEYCODE_ALT_RIGHT:
+            case KeyEvent.KEYCODE_META_LEFT:
+            case KeyEvent.KEYCODE_META_RIGHT:
+            case KeyEvent.KEYCODE_CAPS_LOCK:
+            case KeyEvent.KEYCODE_SYM:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Press modifiers, tap the key, release in reverse order.
+     *
+     * Modifier state is applied per action and always released, so nothing can
+     * be left held on the host. The desk keyboard reports modifier state on
+     * every keystroke but does not reliably send the release, which is how
+     * Shift ended up stuck down.
+     */
+    void sendChord(int ev, boolean ctrl, boolean alt, boolean meta, boolean shift) {
+        List<Integer> mods = new ArrayList<>();
+        if (ctrl) mods.add(K_CTRL);
+        if (alt) mods.add(K_ALT);
+        if (meta) mods.add(K_SUPER);
+        if (shift) mods.add(K_SHIFT);
+        for (int m : mods) sendKeyRaw(m, true);
+        sendKeyRaw(ev, true);
+        sendKeyRaw(ev, false);
+        for (int i = mods.size() - 1; i >= 0; i--) sendKeyRaw(mods.get(i), false);
+        keyLog("evdev " + ev + " mods=" + mods);
+    }
+
     /**
      * Hardware key events — the Horizon OS desk keyboard (hands flat on the
      * desk) and Bluetooth keyboards arrive here, NOT through our hidden text
      * field, so without this they did nothing. Printable characters go out as
-     * text (respecting the headset's layout); navigation keys and chords go
-     * out as evdev key codes so Ctrl/Super combinations work on the host.
+     * text (respecting the headset's layout and case); navigation keys and
+     * chords go out as evdev key codes wrapped in their modifiers.
      */
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (keySink != null && keySink.hasFocus()) {
             return super.dispatchKeyEvent(e);   // IME path handles it
         }
         int kc = e.getKeyCode();
-        int action = e.getAction();
-        boolean down = action == KeyEvent.ACTION_DOWN;
-        int ev = evdevFor(kc);
-        boolean chord = e.isCtrlPressed() || e.isAltPressed()
-                || e.isMetaPressed() || e.isShiftPressed();
+        boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
 
-        if (ev > 0 && (isNavKey(kc) || chord)) {
-            sendKeyRaw(ev, down);
-            if (down) keyLog("evdev " + ev + " (" + kc + ") chord=" + chord);
+        // A bare modifier is NEVER forwarded: only its effect on the next
+        // action matters, and forwarding it risks a stuck key on the host.
+        if (isModifierKey(kc)) {
+            if (down) keyLog("modifier " + kc + " applied per-action");
             return true;
         }
+
+        int ev = evdevFor(kc);
+        boolean nav = isNavKey(kc);
+
         if (down) {
-            int ch = e.getUnicodeChar();
-            if (ch != 0) {
-                keyLog("char '" + (char) ch + "'");
-                sendInput(text(String.valueOf((char) ch)));
+            boolean ctrl = e.isCtrlPressed();
+            boolean alt = e.isAltPressed();
+            boolean meta = e.isMetaPressed();
+            if (!nav && !ctrl && !alt && !meta) {
+                int ch = e.getUnicodeChar();
+                if (ch != 0) {
+                    keyLog("char '" + (char) ch + "'");
+                    sendInput(text(String.valueOf((char) ch)));
+                    return true;
+                }
+            }
+            if (ev > 0) {
+                // Shift matters for nav keys (Shift+Tab); case in text is
+                // already handled by getUnicodeChar.
+                sendChord(ev, ctrl, alt, meta, nav && e.isShiftPressed());
                 return true;
             }
         }
-        if (ev > 0) {
-            if (down) {
-                sendKey(ev);
-                keyLog("evdev " + ev + " (" + kc + ")");
-            }
-            return true;
+        if (ev > 0 || nav) {
+            return true;   // consume the release; the tap was synthesised
         }
         return super.dispatchKeyEvent(e);
     }

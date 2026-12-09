@@ -886,6 +886,16 @@ async fn input_loop(
     let have_ydotool = have("ydotool");
     let mut cal: Option<Cal> = None;
     let mut n: u64 = 0;
+
+    // Never inherit a stuck modifier from a previous session.
+    if have_ydotool {
+        ydotool(&[
+            "key".into(),
+            "42:0 54:0 29:0 97:0 56:0 100:0 125:0 126:0".into(),
+        ])
+        .await;
+    }
+
     loop {
         let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(3600)).await else {
             closed.store(true, Ordering::SeqCst);
