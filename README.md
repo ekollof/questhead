@@ -1,0 +1,100 @@
+# questhead
+
+Virtual screens from an **Omarchy** host to a sideloaded APK on **Quest 3**.
+100% open source, no Meta account, no Microsoft stack, no built-in Virtual
+Display dependency.
+
+```
+ Omarchy (Hyprland)                              Quest 3 (sideloaded APK)
+┌────────────────────────────────────┐          ┌───────────────────────┐
+│ hyprctl output create headless     │          │ QuestHead panel app   │
+│  → HEADLESS-1 (2560x1440)          │  H.264   │  MediaCodec (HW)      │
+│ wf-recorder (wlr-screencopy) ──────┼─────────▶│  → SurfaceView panel  │
+│  VA-API (RX 6800) / x264 fallback  │   TCP    │                       │
+│                             ◀──────┼──────────│ touch / keys / scroll │
+│ uinput inject (ydotool/evdev)      │  input   │                       │
+│ Avahi: _questhead._tcp             │◀────────▶│ NsdManager discovery  │
+└────────────────────────────────────┘          └───────────────────────┘
+```
+
+## Why this instead of the built-in Virtual Display?
+
+Investigated first (see [`docs/RESEARCH.md`](docs/RESEARCH.md)): Meta's
+built-in `com.oculus.remotedesktop` supports Windows/Mac only. Its LAN path
+(Highwind/DISCO) needs Meta-signed Ed25519 certs + a server-side flag retail
+headsets won't let you force, and the Win11 path lives inside Microsoft
+binaries (Store UWP, IddCx driver, TPM — unrunnable in Bottles/Wine). Copying
+Windows certs to Linux is credential theft and wouldn't verify anyway.
+
+So: duplicate the *functionality* with our own protocol. Virtual output on
+the compositor, HW encode where possible, plain TCP, HW decode on the
+headset. qwayland/OpenDisplay proved the pattern; this is the
+Omarchy/Hyprland-native version.
+
+## Quick start
+
+```sh
+# host deps (Omarchy/Arch)
+sudo pacman -S --needed wf-recorder ffmpeg avahi android-tools ydotool
+
+# 1. check host
+./questhead doctor
+
+# 2. create Quest-sized virtual screen
+./questhead virtual-on --mode 2560x1440@60
+
+# 3. serve it (test pattern first — no capture needed)
+./questhead serve --test
+
+# 4. real desktop (needs portal approval once, remembered after)
+./questhead serve
+
+# Quest 3: enable developer mode, then
+adb install client/app/build/outputs/apk/debug/app-debug.apk
+# open QuestHead → tap your Omarchy host → new monitor appears
+# move windows with Super+Shift+Right (Omarchy) or --workspace 8
+```
+
+Full steps: [`docs/SETUP.md`](docs/SETUP.md). Protocol: [`PROTOCOL.md`](PROTOCOL.md).
+
+## Commands
+
+```
+questhead doctor               deps, GPU/VA-API, Hyprland, portal, net
+questhead virtual-on [--mode WxH@Hz] [--pos auto-right|WxH]
+questhead virtual-off [--all]
+questhead virtual-status
+questhead serve [--test] [--port 7710] [--width 2560 --height 1440]
+                [--fps 60] [--bitrate-mbps 20] [--codec h264|hevc]
+                [--encoder auto|vaapi|x264] [--workspace 8]
+questhead discover             browse _questhead._tcp on the LAN
+questhead logs                 tail server log
+```
+
+## Layout
+
+```
+questhead                  CLI
+PROTOCOL.md                wire protocol (v1)
+server/questhead_server.py host server (virtual display + capture + stream)
+client/                    QuestHead APK (NsdManager + MediaCodec, no deps)
+docs/SETUP.md              host + Quest setup, sideloading, troubleshooting
+docs/RESEARCH.md           why not the built-in Virtual Display
+systemd/questhead@.service login unit template
+```
+
+## Status / gaps (honest)
+
+- Working: virtual display mgmt, mDNS advertise/discover, test-pattern
+  stream, H.264/HEVC via VA-API (`h264_vaapi`/`hevc_vaapi`) + `libx264`
+  fallback, multi-panel (one TCP connection per panel = one monitor).
+- Beta: `wf-recorder` capture on HEADLESS (portal dialog once); input inject
+  via `ydotool` where present, else logged.
+- TODO: cursor side-channel on Hyprland (painted into video for now),
+  audio, per-panel resolution renegotiation, Flatpak, GNOME/KDE backends.
+
+## Safety
+
+LAN-only, no account, no telemetry. Stream is **unencrypted** — trusted
+network only (same as OpenDisplay/qwayland v1). Do not expose ports
+to the internet.

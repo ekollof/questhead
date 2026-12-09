@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# questhead — Omarchy virtual screens for Quest 3 (open source stack).
+set -euo pipefail
+
+QH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="$HOME/.local/share/questhead"
+LOG_DIR="$STATE_DIR/logs"
+PORT=7710
+SERVICE="_questhead._tcp"
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+die() { echo "questhead: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+host_ip() {
+  ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1
+}
+
+host_id() {
+  if [[ -f "$STATE_DIR/host-id" ]]; then cat "$STATE_DIR/host-id"; else
+    python3 -c "import uuid; print(uuid.uuid4())" | tee "$STATE_DIR/host-id"
+  fi
+}
+
+cmd_doctor() {
+  echo "== questhead doctor =="
+  echo "host: $(hostname) ip: $(host_ip || echo '?')"
+  echo "hyprland: $(hyprctl version 2>/dev/null | head -1 || echo MISSING)"
+  echo "monitors:"; hyprctl monitors 2>/dev/null | grep -E 'Monitor|resolution' | head -12 || echo "  (hyprctl failed)"
+  echo "ffmpeg: $(have ffmpeg && ffmpeg -hide_banner -version 2>/dev/null | head -1 || echo MISSING)"
+  echo -n "encoders: "; python3 -c "
+import subprocess
+try:
+    o = subprocess.run(['ffmpeg','-hide_banner','-encoders'],capture_output=True,text=True,timeout=10).stdout
+    print(' '.join(e for e in ('h264_vaapi','hevc_vaapi','libx264') if e in o) or 'NONE')
+except Exception as e: print('ffmpeg query failed:', e)"
+  echo "wf-recorder: $(have wf-recorder && echo ok || echo MISSING — sudo pacman -S wf-recorder)"
+  echo "ydotool(input): $(have ydotool && echo ok || echo missing — input will be logged only)"
+  echo "avahi: $(have avahi-publish-service && echo ok || echo MISSING)"
+  echo "adb(quest sideload): $(have adb && adb version 2>/dev/null | head -1 || echo MISSING — sudo pacman -S android-tools)"
+  echo "portal-hyprland: $(systemctl --user is-active xdg-desktop-portal-hyprland 2>/dev/null || echo inactive)"
+  [[ -c /dev/uinput ]] && echo "uinput: present" || echo "uinput: no /dev/uinput (ydotool path needs it)"
+}
+
+cmd_virtual_on() {
+  local mode="2560x1440@60" pos="" workspace=""
+  while [[ $# -gt 0 ]]; do case "$1" in
+    --mode) mode="$2"; shift 2;;
+    --pos) pos="$2"; shift 2;;
+    --workspace) workspace="$2"; shift 2;;
+    *) die "virtual-on [--mode WxH@Hz] [--pos auto-right|auto-left|XxY] [--workspace N]";;
+  esac; done
+  local headless
+  headless=$(hyprctl monitors -j 2>/dev/null | python3 -c "
+import json,sys
+try:
+    ms=json.load(sys.stdin)
+    hs=[m['name'] for m in ms if 'HEADLESS' in m['name']]
+    print(hs[0] if hs else '')
+except Exception: print('')")
+  if [[ -z "$headless" ]]; then
+    echo "creating headless output…"
+    hyprctl output create headless >/dev/null
+    sleep 1
+    headless=$(hyprctl monitors -j | python3 -c "
+import json,sys
+ms=json.load(sys.stdin)
+hs=[m['name'] for m in ms if 'HEADLESS' in m['name']]
+print(hs[0] if hs else '')")
+    [[ -n "$headless" ]] || die "hyprctl did not create a HEADLESS output"
+  fi
+  echo "headless: $headless → $mode"
+  if [[ -z "$pos" || "$pos" == auto-right ]]; then
+    local right
+    right=$(hyprctl monitors -j | python3 -c "
+import json,sys
+ms=json.load(sys.stdin)
+phys=[m for m in ms if 'HEADLESS' not in m['name']]
+print(max((m['x']+m['width'] for m in phys), default=0))")
+    hyprctl keyword monitor "$headless,$mode,${right}x0,1"
+  elif [[ "$pos" == auto-left ]]; then
+    hyprctl keyword monitor "$headless,$mode,0x0,1"
+  else
+    hyprctl keyword monitor "$headless,$mode,$pos,1"
+  fi
+  echo "$headless" > "$STATE_DIR/headless"
+  if [[ -n "$workspace" ]]; then
+    hyprctl dispatch moveworkspacetomonitor "$workspace $headless" 2>/dev/null || true
+    echo "workspace $workspace → $headless"
+  fi
+  hyprctl monitors | grep -A2 HEADLESS || true
+  echo "tip: move windows with Super+Shift+Right, or: questhead serve --workspace 8"
+}
+
+cmd_virtual_off() {
+  local all=0; [[ "${1:-}" == "--all" ]] && all=1
+  local headless=""; [[ -f "$STATE_DIR/headless" ]] && headless=$(cat "$STATE_DIR/headless")
+  if (( all )); then
+    hyprctl monitors -j | python3 -c "
+import json,sys,subprocess
+for m in json.load(sys.stdin):
+    if 'HEADLESS' in m['name']: subprocess.run(['hyprctl','output','remove',m['name']])" || true
+    rm -f "$STATE_DIR/headless"; echo "removed all HEADLESS outputs"
+  elif [[ -n "$headless" ]]; then
+    hyprctl output remove "$headless" || true
+    rm -f "$STATE_DIR/headless"; echo "removed $headless"
+  else echo "no recorded headless (use --all to sweep)"; fi
+}
+
+cmd_virtual_status() { hyprctl monitors 2>/dev/null | grep -B1 -A3 -E 'HEADLESS|Monitor' | head -30; }
+
+cmd_serve() {
+  # advertise mDNS + run server; Ctrl-C stops both
+  local extra=()
+  while [[ $# -gt 0 ]]; do extra+=("$1"); shift; done
+  have avahi-publish-service || die "need avahi (avahi-publish-service)"
+  local ip name hid log
+  ip=$(host_ip); name="$(hostname)-omarchy"; hid=$(host_id)
+  log="$LOG_DIR/serve-$(date +%Y%m%d-%H%M%S).log"
+  trap 'kill 0 2>/dev/null' EXIT
+  avahi-publish-service "$name" "$SERVICE" "$PORT" \
+    "name=$name" "id=$hid" proto=1 "codecs=h264,hevc" &
+  echo "advertising $SERVICE on $ip:$PORT — QuestHead should list '$name'"
+  echo "logging to $log"
+  python3 "$QH_DIR/server/questhead_server.py" --port "$PORT" "${extra[@]}" 2>&1 | tee "$log"
+}
+
+cmd_discover() {
+  timeout 8 avahi-browse -r -t "$SERVICE" 2>/dev/null || avahi-browse -r -t "$SERVICE"
+}
+
+cmd_logs() { ls -t "$LOG_DIR" | head; tail -100 "$LOG_DIR/$(ls -t "$LOG_DIR" | head -1)"; }
+
+case "${1:-help}" in
+  doctor) shift; cmd_doctor "$@";;
+  virtual-on) shift; cmd_virtual_on "$@";;
+  virtual-off) shift; cmd_virtual_off "$@";;
+  virtual-status) shift; cmd_virtual_status "$@";;
+  serve) shift; cmd_serve "$@";;
+  discover) shift; cmd_discover "$@";;
+  logs) shift; cmd_logs "$@";;
+  *) sed -n '1,40p' "$QH_DIR/README.md";;
+esac
