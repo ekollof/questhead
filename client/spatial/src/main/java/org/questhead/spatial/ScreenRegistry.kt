@@ -11,15 +11,15 @@ object ScreenRegistry {
     val open = mutableStateListOf<String>()
 
     private val windows = mutableMapOf<String, ScreenActivity>()
-    private val panels = mutableMapOf<String, ScreenPanel>()
+
+    /**
+     * Panel of the screen window the ray last touched. The floating
+     * keyboard is global: it types into this window, whichever screen
+     * that is, instead of being bound to the window that opened it.
+     */
+    var activePanel: ScreenPanel? = null
 
     private var keyboard: KeyboardActivity? = null
-
-    fun setPanel(output: String, panel: ScreenPanel?) {
-        if (panel == null) panels.remove(output) else panels[output] = panel
-    }
-
-    fun panelFor(output: String): ScreenPanel? = panels[output]
 
     fun add(name: String) {
         if (!open.contains(name)) open.add(name)
@@ -33,7 +33,6 @@ object ScreenRegistry {
     fun remove(name: String) {
         open.remove(name)
         windows.remove(name)
-        panels.remove(name)
     }
 
     fun registerKeyboard(activity: KeyboardActivity) {

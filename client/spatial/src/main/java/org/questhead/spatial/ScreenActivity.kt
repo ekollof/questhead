@@ -55,11 +55,14 @@ class ScreenActivity : ComponentActivity() {
 
     fun attachPanel(panel: ScreenPanel?) {
         screenPanel = panel
-        ScreenRegistry.setPanel(output, panel)
+        if (panel != null) ScreenRegistry.activePanel = panel
     }
 
     /** Open the detached floating keyboard panel next to this screen window. */
     fun openKeyboard(output: String) {
+        // The keyboard is global: start by targeting this window, then
+        // follow whichever screen window the ray touches next.
+        screenPanel?.let { ScreenRegistry.activePanel = it }
         if (ScreenRegistry.keyboardOpen()) {
             ScreenRegistry.bringKeyboardFront()
             return
@@ -86,6 +89,8 @@ class ScreenActivity : ComponentActivity() {
 
     /** Take shell focus when the ray enters, so the stick scrolls this panel. */
     fun focusSelf() {
+        // The global keyboard follows the ray: last touched window wins.
+        screenPanel?.let { ScreenRegistry.activePanel = it }
         if (!hasWindowFocus()) window.decorView.requestFocus()
     }
 
