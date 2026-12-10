@@ -1230,6 +1230,16 @@ async fn inject(
     }
 }
 
+/// Release every modifier, so closing a panel cannot leave Ctrl/Alt stuck on
+/// the host keyboard.
+async fn release_keys() {
+    ydotool(&[
+        "key".into(),
+        "42:0 54:0 29:0 97:0 56:0 100:0 125:0 126:0".into(),
+    ])
+    .await;
+}
+
 async fn input_loop(
     mut rd: OwnedReadHalf,
     geom: Arc<std::sync::Mutex<Option<Geometry>>>,
@@ -1242,15 +1252,14 @@ async fn input_loop(
 
     // Never inherit a stuck modifier from a previous session.
     if have_ydotool {
-        ydotool(&[
-            "key".into(),
-            "42:0 54:0 29:0 97:0 56:0 100:0 125:0 126:0".into(),
-        ])
-        .await;
+        release_keys().await;
     }
 
     loop {
         let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(3600)).await else {
+            if have_ydotool {
+                release_keys().await;
+            }
             closed.store(true, Ordering::SeqCst);
             return;
         };
@@ -1299,6 +1308,9 @@ async fn input_loop(
 
         if t == T_REFUSE {
             log(format!("client refuses codec: {}", String::from_utf8_lossy(&payload)));
+            if have_ydotool {
+                release_keys().await;
+            }
             closed.store(true, Ordering::SeqCst);
             return;
         }

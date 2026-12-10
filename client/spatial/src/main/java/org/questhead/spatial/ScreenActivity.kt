@@ -268,10 +268,10 @@ private fun ScreenContent(host: String, port: Int, output: String) {
             KeyChip("L") { panel.value?.pointerClick(1) }
             KeyChip("M") { panel.value?.pointerClick(2) }
             KeyChip("R") { panel.value?.pointerClick(3) }
-            ModChip("Ctrl", 29, mods)
-            ModChip("Alt", 56, mods)
-            ModChip("Super", 125, mods)
-            ModChip("Shift", 42, mods)
+            ModChip("Ctrl", 29, mods, panel.value)
+            ModChip("Alt", 56, mods, panel.value)
+            ModChip("Super", 125, mods, panel.value)
+            ModChip("Shift", 42, mods, panel.value)
         }
     }
 }
@@ -293,9 +293,14 @@ private fun KeyChip(label: String, active: Boolean = false, onClick: () -> Unit)
 }
 
 @Composable
-private fun ModChip(label: String, code: Int, mods: MutableList<Int>) {
+private fun ModChip(label: String, code: Int, mods: MutableList<Int>, panel: ScreenPanel?) {
     KeyChip(label, active = mods.contains(code)) {
-        if (!mods.remove(code)) mods.add(code)
+        if (mods.remove(code)) {
+            panel?.pointerKeyUp(code)
+        } else {
+            mods.add(code)
+            panel?.pointerKeyDown(code)
+        }
     }
 }
 

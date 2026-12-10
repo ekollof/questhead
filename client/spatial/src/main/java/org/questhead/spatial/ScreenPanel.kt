@@ -201,14 +201,15 @@ class ScreenPanel(
 
     fun pointerClick(b: Int) = click(b)
 
+    fun pointerKeyDown(code: Int) = keyRaw(code, true)
+
+    fun pointerKeyUp(code: Int) = keyRaw(code, false)
+
     /** Latch modifiers around one key tap, for the Compose key strip. */
     fun pointerKey(code: Int, mods: List<Int>) {
-        for (m in mods) keyRaw(m, true)
-        try {
-            keyTap(code)
-        } finally {
-            for (m in mods.reversed()) keyRaw(m, false)
-        }
+        // Modifiers are already held down by the modifier chips; wrapping the
+        // tap in another down/up would release them after one key.
+        keyTap(code)
     }
 
     fun click(buttonIndex: Int) {
