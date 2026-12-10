@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -19,7 +21,6 @@ import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -66,9 +67,17 @@ class ScreenPanel(
 
     /**
      * Pointer callbacks run on the main thread, where Android forbids network
-     * I/O. Queue input and let one writer thread own the socket.
+     * I/O. Queue input and let one writer thread own the socket. Moves are
+     * coalesced (only the newest matters); keys/buttons/text are never
+     * dropped, because the writer drains slower than a fast typist taps.
      */
-    private val outbox = LinkedBlockingQueue<String>(256)
+    private val outbox = LinkedBlockingQueue<String>(1024)
+    private val queueLock = Any()
+
+    /** Typed characters waiting to be sent as one text message. */
+    private val pendingText = StringBuilder()
+    private val textHandler = Handler(Looper.getMainLooper())
+    private val flushTextRunnable = Runnable { flushText() }
 
     /** Reports the negotiated stream settings so the control panel can show them. */
     var onStreamInfo: ((Proto.StreamInfo) -> Unit)? = null
@@ -184,6 +193,8 @@ class ScreenPanel(
 
     fun stop() {
         // Queue the ups while the writer is still alive, then stop it.
+        flushText()
+        textHandler.removeCallbacks(flushTextRunnable)
         heldKeys.toList().forEach { code ->
             val ev = evdevFor(code)
             if (ev > 0) keyRaw(ev, false)
@@ -358,11 +369,15 @@ class ScreenPanel(
 
     private fun inputWriter(out: DataOutputStream, token: Any) {
         while (running && connToken === token) {
-            val line = try {
-                outbox.poll(500, TimeUnit.MILLISECONDS)
-            } catch (e: InterruptedException) {
-                break
-            } ?: continue
+            val line = synchronized(queueLock) { outbox.poll() }
+            if (line == null) {
+                try {
+                    Thread.sleep(5)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
             try {
                 Proto.write(out, Proto.T_INPUT, line.toByteArray())
             } catch (e: Exception) {
@@ -374,8 +389,32 @@ class ScreenPanel(
 
     private fun send(type: Int, json: JSONObject) {
         if (type != Proto.T_INPUT) return
-        if (outbox.remainingCapacity() == 0) outbox.poll()
-        outbox.offer(json.toString())
+        val s = json.toString()
+        val isMove = s.contains("\"t\":\"move\"")
+        synchronized(queueLock) {
+            if (isMove) {
+                // Drop the newest move when full; never sacrifice a key.
+                if (outbox.remainingCapacity() > 0) outbox.offer(s)
+                return@synchronized
+            }
+            // A key/button must land at the *current* pointer, not behind a
+            // backlog of stale moves: keep only the most recent queued move.
+            val drained = ArrayList<String>()
+            outbox.drainTo(drained)
+            drained.lastOrNull { it.contains("\"t\":\"move\"") }?.let { outbox.offer(it) }
+            if (outbox.remainingCapacity() == 0) outbox.poll()
+            outbox.offer(s)
+        }
+    }
+
+    private fun flushText() {
+        val s = synchronized(pendingText) {
+            if (pendingText.isEmpty()) ""
+            else pendingText.toString().also { pendingText.setLength(0) }
+        }
+        if (s.isNotEmpty()) {
+            send(Proto.T_INPUT, JSONObject().put("t", "text").put("s", s))
+        }
     }
 
     private var lastMoveAt = 0L
@@ -398,6 +437,7 @@ class ScreenPanel(
     }
 
     private fun button(b: Int, down: Boolean) {
+        flushText()
         try {
             send(Proto.T_INPUT, JSONObject().put("t", "button").put("b", b).put("down", down))
         } catch (_: Exception) {
@@ -405,6 +445,7 @@ class ScreenPanel(
     }
 
     private fun keyRaw(code: Int, down: Boolean) {
+        flushText()
         try {
             send(Proto.T_INPUT, JSONObject().put("t", "key").put("code", code).put("down", down))
         } catch (_: Exception) {
@@ -417,10 +458,12 @@ class ScreenPanel(
     }
 
     private fun text(s: String) {
-        try {
-            send(Proto.T_INPUT, JSONObject().put("t", "text").put("s", s))
-        } catch (_: Exception) {
-        }
+        // Batch fast taps into one text message (one ydotool invocation on
+        // the host) instead of spawning a process per character; flushed
+        // after 120ms idle or before any key/button send.
+        synchronized(pendingText) { pendingText.append(s) }
+        textHandler.removeCallbacks(flushTextRunnable)
+        textHandler.postDelayed(flushTextRunnable, 120)
     }
 
     // Hardware keys (desk keyboard, Bluetooth, controllers) as real evdev

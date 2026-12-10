@@ -28,7 +28,9 @@
         </activity>
 
         <!-- One top-level Home panel per mirrored screen: its own window, own
-             input channel, and the system's grab bar for moving it. -->
+             input channel, and the system's grab bar for moving it. The ⌨
+             chip summons the Horizon system keyboard via a hidden EditText
+             sink in this activity. -->
         <activity
             android:name=".ScreenActivity"
             android:exported="false"
@@ -41,23 +43,6 @@
                 android:defaultHeight="720dp"
                 android:minWidth="640dp"
                 android:minHeight="360dp" />
-        </activity>
-
-        <!-- Floating keyboard: its own panel so the screen window keeps its
-             full height. Drag it under the screen window and tilt it with
-             the panel edge handles to type in the air. -->
-        <activity
-            android:name=".KeyboardActivity"
-            android:exported="false"
-            android:resizeableActivity="true"
-            android:documentLaunchMode="always"
-            android:taskAffinity=""
-            android:configChanges="keyboard|keyboardHidden|screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density">
-            <layout
-                android:defaultWidth="1400dp"
-                android:defaultHeight="380dp"
-                android:minWidth="900dp"
-                android:minHeight="300dp" />
         </activity>
     </application>
 </manifest>
