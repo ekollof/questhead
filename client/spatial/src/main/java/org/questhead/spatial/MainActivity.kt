@@ -487,6 +487,7 @@ private fun ControlPanel(
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
             OutlinedButton(onClick = onRefresh, enabled = !busy) { Text("Refresh") }
+            OutlinedButton(onClick = { ScreenRegistry.closeAll() }) { Text("Close windows") }
             OutlinedButton(
                 onClick = onDisconnect,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Palette.muted),

@@ -178,7 +178,28 @@ class ScreenPanel(
 
     fun pointerButton(b: Int, down: Boolean) = button(b, down)
 
-    fun pointerScroll(dy: Float) = scrollBy(dy)
+    private var lastScrollSent = 0L
+    private var scrollAccum = 0f
+    private val scrollLock = Any()
+
+    fun pointerScroll(dy: Float) = pointerScrollAt(dy, 0f, 0f)
+
+    /** Throttled scroll for both the stick and the ▲/▼ buttons. */
+    fun pointerScrollAt(dy: Float, x: Float, y: Float) {
+        synchronized(scrollLock) { scrollAccum += dy }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastScrollSent < 100L) return
+        val delta = synchronized(scrollLock) {
+            val d = scrollAccum
+            scrollAccum = 0f
+            d
+        }
+        if (delta == 0f) return
+        lastScrollSent = now
+        val step = delta.coerceIn(-120f, 120f)
+        Log.i(TAG, "$output scroll $step")
+        scrollBy(step)
+    }
 
     fun pointerText(s: String) = text(s)
 
@@ -362,7 +383,19 @@ class ScreenPanel(
         outbox.offer(json.toString())
     }
 
+    private var lastMoveAt = 0L
+    private var lastMoveX = -1f
+    private var lastMoveY = -1f
+
     private fun moveTo(nx: Float, ny: Float) {
+        // The ray emits far more moves than a desktop needs; each one costs a
+        // ydotool process on the host, so throttle and drop stationary moves.
+        val now = SystemClock.uptimeMillis()
+        if (now - lastMoveAt < 25L) return
+        if (Math.abs(nx - lastMoveX) < 0.0015f && Math.abs(ny - lastMoveY) < 0.0015f) return
+        lastMoveAt = now
+        lastMoveX = nx
+        lastMoveY = ny
         try {
             send(Proto.T_INPUT, JSONObject().put("t", "move").put("x", nx).put("y", ny))
         } catch (_: Exception) {
@@ -370,10 +403,11 @@ class ScreenPanel(
     }
 
     private fun scrollBy(dy: Float) {
-        try {
-            send(Proto.T_INPUT, JSONObject().put("t", "scroll").put("dy", dy))
-        } catch (_: Exception) {
-        }
+        // Page keys go to the focused remote window, independent of where the
+        // host pointer currently is (other panels keep moving it).
+        val code = if (dy > 0) 104 else 109 // KEY_PAGEUP / KEY_PAGEDOWN
+        val steps = Math.ceil(Math.abs(dy) / 40.0).toInt().coerceIn(1, 3)
+        repeat(steps) { keyTap(code) }
     }
 
     private fun button(b: Int, down: Boolean) {

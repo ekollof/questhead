@@ -1204,9 +1204,14 @@ async fn inject(
             let dy = ev.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let steps = ((dy.abs() / 40.0).ceil() as u32).clamp(1, 10);
             let code = if dy > 0.0 { "4" } else { "5" };
+            log(format!("scroll dy={dy:.1} steps={steps} code={code}"));
+            // One process for the whole burst; spawning per notch starves
+            // pointer moves and makes the cursor lag behind the ray.
+            let mut args: Vec<String> = vec!["click".into()];
             for _ in 0..steps {
-                ydotool(&["click".into(), code.into()]).await;
+                args.push(code.to_string());
             }
+            ydotool(&args).await;
         }
         "key" => {
             let code = ev.get("code").and_then(|v| v.as_u64()).unwrap_or(0);

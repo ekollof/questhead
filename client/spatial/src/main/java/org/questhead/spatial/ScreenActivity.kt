@@ -65,6 +65,11 @@ class ScreenActivity : ComponentActivity() {
         screenPanel = panel
     }
 
+    /** Take shell focus when the ray enters, so the stick scrolls this panel. */
+    fun focusSelf() {
+        if (!hasWindowFocus()) window.decorView.requestFocus()
+    }
+
     /** Right stick scrolls the remote desktop, like a mouse wheel. */
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         // Horizon OS turns the right stick into a panel scroll before the app
@@ -75,7 +80,7 @@ class ScreenActivity : ComponentActivity() {
             val delta = if (Math.abs(v) >= Math.abs(h)) v else h
             if (delta != 0f) {
                 Log.i("QHSpatial", "panel scroll v=$v h=$h")
-                screenPanel?.pointerScroll(-delta * 400f)
+                screenPanel?.pointerScroll(delta * 400f)
                 return true
             }
         }
@@ -189,6 +194,7 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                         while (true) {
                             val event = awaitPointerEvent()
                             val c = event.changes.firstOrNull() ?: continue
+                            (context as? ScreenActivity)?.focusSelf()
                             val px = c.position.x
                             val py = c.position.y
                             val nx = (px / size.width).coerceIn(0f, 1f)
@@ -197,6 +203,9 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                             val wheel = c.scrollDelta.y
                             if (wheel != 0f) {
                                 panel.value?.pointerScroll(wheel * 400f)
+                                // A scroll event is not a pointer move; treat
+                                // its position as stale.
+                                continue
                             }
 
                             if (c.pressed && !pressed) {
@@ -247,6 +256,8 @@ private fun ScreenContent(host: String, port: Int, output: String) {
         ) {
             KeyChip("⌨") { keyboard.show() }
             KeyChip("⌨✕") { keyboard.hide() }
+            KeyChip("▲") { panel.value?.pointerScrollAt(120f, 0.5f, 0.5f) }
+            KeyChip("▼") { panel.value?.pointerScrollAt(-120f, 0.5f, 0.5f) }
             KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
             KeyChip("Tab") { panel.value?.pointerKey(15, mods) }
             KeyChip("⏎") { panel.value?.pointerKey(28, mods) }

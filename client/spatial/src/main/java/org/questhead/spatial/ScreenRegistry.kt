@@ -31,4 +31,12 @@ object ScreenRegistry {
         windows.remove(name)?.finishAndRemoveTask()
         open.remove(name)
     }
+
+    /** Close every screen window, e.g. before starting a clean layout. */
+    fun closeAll() {
+        val all = windows.values.toList()
+        windows.clear()
+        open.clear()
+        for (a in all) a.finishAndRemoveTask()
+    }
 }
