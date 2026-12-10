@@ -1,7 +1,18 @@
 package org.questhead.spatial
 
 import android.app.Activity
+import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.Log
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -16,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +39,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +58,45 @@ import androidx.compose.ui.viewinterop.AndroidView
 class ScreenActivity : ComponentActivity() {
 
     private var output = ""
+    private var screenPanel: ScreenPanel? = null
+    private var lastStickScroll = 0L
+
+    fun attachPanel(panel: ScreenPanel?) {
+        screenPanel = panel
+    }
+
+    /** Right stick scrolls the remote desktop, like a mouse wheel. */
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        // Horizon OS turns the right stick into a panel scroll before the app
+        // sees joystick axes, so this is the event that actually arrives.
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            val delta = if (Math.abs(v) >= Math.abs(h)) v else h
+            if (delta != 0f) {
+                Log.i("QHSpatial", "panel scroll v=$v h=$h")
+                screenPanel?.pointerScroll(-delta * 400f)
+                return true
+            }
+        }
+        if (event.isFromSource(InputDevice.SOURCE_JOYSTICK) ||
+            event.isFromSource(InputDevice.SOURCE_GAMEPAD)
+        ) {
+            val rightY = event.getAxisValue(MotionEvent.AXIS_RY)
+            val leftY = event.getAxisValue(MotionEvent.AXIS_Y)
+            val vertical = if (Math.abs(rightY) >= Math.abs(leftY)) rightY else leftY
+            val now = SystemClock.uptimeMillis()
+            if (Math.abs(vertical) > 0.35f) {
+                if (now - lastStickScroll > 70) {
+                    lastStickScroll = now
+                    Log.i("QHSpatial", "stick vertical=$vertical (ry=$rightY y=$leftY)")
+                    screenPanel?.pointerScroll(vertical * 120f)
+                }
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +131,14 @@ private fun ScreenContent(host: String, port: Int, output: String) {
     val context = LocalContext.current
     val panel = remember { mutableStateOf<ScreenPanel?>(null) }
     val mods = remember { mutableStateListOf<Int>() }
+    val keyboard = remember {
+        KeyboardSink(
+            context,
+            onBackspace = { panel.value?.pointerBackspace() },
+            onText = { panel.value?.pointerText(it) },
+            onEnter = { panel.value?.pointerKey(28, mods) },
+        )
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -106,6 +166,7 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 factory = { ctx ->
                     ScreenPanel(ctx, host, port, output).also { p ->
                         panel.value = p
+                        (context as? ScreenActivity)?.attachPanel(p)
                         p.start()
                     }
                 },
@@ -113,6 +174,7 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 onRelease = {
                     it.stop()
                     panel.value = null
+                    (context as? ScreenActivity)?.attachPanel(null)
                 },
             )
             // Embedded views don't receive ray presses reliably in this shell;
@@ -131,6 +193,11 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                             val py = c.position.y
                             val nx = (px / size.width).coerceIn(0f, 1f)
                             val ny = (py / size.height).coerceIn(0f, 1f)
+
+                            val wheel = c.scrollDelta.y
+                            if (wheel != 0f) {
+                                panel.value?.pointerScroll(wheel * 400f)
+                            }
 
                             if (c.pressed && !pressed) {
                                 // Press immediately so a hold+move drag works,
@@ -163,6 +230,11 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                     }
                 },
             )
+            // Invisible IME sink: focusing it summons the Horizon keyboard.
+            AndroidView(
+                factory = { keyboard.view },
+                modifier = Modifier.size(1.dp).alpha(0f),
+            )
         }
 
         Row(
@@ -173,6 +245,8 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            KeyChip("⌨") { keyboard.show() }
+            KeyChip("⌨✕") { keyboard.hide() }
             KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
             KeyChip("Tab") { panel.value?.pointerKey(15, mods) }
             KeyChip("⏎") { panel.value?.pointerKey(28, mods) }
@@ -211,5 +285,94 @@ private fun KeyChip(label: String, active: Boolean = false, onClick: () -> Unit)
 private fun ModChip(label: String, code: Int, mods: MutableList<Int>) {
     KeyChip(label, active = mods.contains(code)) {
         if (!mods.remove(code)) mods.add(code)
+    }
+}
+
+/**
+ * Hidden EditText that summons the Horizon OS keyboard. Only the diff between
+ * successive field values is replayed to the host, so backspace and IME
+ * composition behave like typing on the remote machine.
+ */
+private class KeyboardSink(
+    context: Context,
+    private val onBackspace: () -> Unit,
+    private val onText: (String) -> Unit,
+    private val onEnter: () -> Unit,
+) {
+    val view = EditText(context).apply {
+        setSingleLine(true)
+        imeOptions = EditorInfo.IME_ACTION_DONE
+        inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        alpha = 0f
+    }
+
+    private val imm =
+        context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+    private var last = ""
+    private var suppress = false
+
+    init {
+        // Do not steal focus (and pop the keyboard) when the window opens.
+        view.isFocusable = false
+        view.isFocusableInTouchMode = false
+        view.clearFocus()
+
+        view.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: Editable?) {
+                if (suppress) return
+                val now = e?.toString() ?: return
+                diff(last, now)
+                last = now
+                if (now.length > 32) reset()
+            }
+        })
+        view.setOnEditorActionListener { _, _, _ ->
+            onEnter()
+            reset()
+            true
+        }
+    }
+
+    fun show() {
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.requestFocus()
+        view.post { imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
+    }
+
+    fun hide() {
+        imm.hideSoftInputFromWindow(view.windowToken, 0)
+        view.clearFocus()
+        view.isFocusable = false
+        reset()
+    }
+
+    fun reset() {
+        suppress = true
+        view.setText("")
+        suppress = false
+        last = ""
+    }
+
+    /** Replay the shortest edit: deletions first, then inserted text. */
+    private fun diff(before: String, after: String) {
+        if (before == after) return
+        var prefix = 0
+        val max = minOf(before.length, after.length)
+        while (prefix < max && before[prefix] == after[prefix]) prefix++
+        var suffix = 0
+        while (suffix < max - prefix &&
+            before[before.length - 1 - suffix] == after[after.length - 1 - suffix]
+        ) {
+            suffix++
+        }
+        val removed = before.length - prefix - suffix
+        val added = after.substring(prefix, after.length - suffix)
+        repeat(removed) { onBackspace() }
+        if (added.isNotEmpty()) onText(added)
     }
 }

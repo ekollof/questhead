@@ -180,6 +180,10 @@ class ScreenPanel(
 
     fun pointerScroll(dy: Float) = scrollBy(dy)
 
+    fun pointerText(s: String) = text(s)
+
+    fun pointerBackspace() = keyTap(14)
+
     fun pointerClick(b: Int) = click(b)
 
     /** Latch modifiers around one key tap, for the Compose key strip. */
