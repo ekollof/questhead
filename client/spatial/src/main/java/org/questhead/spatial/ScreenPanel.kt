@@ -188,7 +188,7 @@ class ScreenPanel(
     fun pointerScrollAt(dy: Float, x: Float, y: Float) {
         synchronized(scrollLock) { scrollAccum += dy }
         val now = SystemClock.uptimeMillis()
-        if (now - lastScrollSent < 100L) return
+        if (now - lastScrollSent < 300L) return
         val delta = synchronized(scrollLock) {
             val d = scrollAccum
             scrollAccum = 0f
@@ -196,7 +196,7 @@ class ScreenPanel(
         }
         if (delta == 0f) return
         lastScrollSent = now
-        val step = delta.coerceIn(-120f, 120f)
+        val step = if (delta > 0) 120f else -120f
         Log.i(TAG, "$output scroll $step")
         scrollBy(step)
     }
@@ -403,11 +403,10 @@ class ScreenPanel(
     }
 
     private fun scrollBy(dy: Float) {
-        // Page keys go to the focused remote window, independent of where the
-        // host pointer currently is (other panels keep moving it).
+        // One page per send. The caller throttles to ~3 pages/second, which is
+        // a comfortable stick speed; a burst of PageDown is far too fast.
         val code = if (dy > 0) 104 else 109 // KEY_PAGEUP / KEY_PAGEDOWN
-        val steps = Math.ceil(Math.abs(dy) / 40.0).toInt().coerceIn(1, 3)
-        repeat(steps) { keyTap(code) }
+        keyTap(code)
     }
 
     private fun button(b: Int, down: Boolean) {
