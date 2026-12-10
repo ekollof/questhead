@@ -33,6 +33,13 @@ Every message: `<u8 type><u32 LE length><payload>`.
 | `0x11` | C→S | JSON `input` | pointer/keys/scroll/text (below) |
 | `0x18` | C→S | UTF-8 string | client refuses codec → server steps down |
 | `0x04` | S→C | UTF-8 string | fatal error, server closes after |
+| `0x20` | C→S | — | list outputs |
+| `0x21` | S→C | JSON `{current,outputs:[{name,width,height,scale,kind}]}` | outputs reply (also sent after hello and after every output command) |
+| `0x22` | C→S | JSON `{name}` | switch this session to output |
+| `0x23` | C→S | JSON `{width,height}` | create a virtual output and switch to it |
+| `0x24` | C→S | JSON `{name}` | remove a virtual output (see below) |
+| `0x25` | C→S | JSON `{name,width,height}` | resize a virtual output |
+| `0x26` | S→C | UTF-8 output name | your output is being removed: close your window now |
 
 - Video MUST be H.264 or HEVC Annex-B (start codes `00 00 00 01`), SPS/PPS
   in-band before every keyframe. Quest `MediaCodec` (`video/avc`,
@@ -69,6 +76,14 @@ Every message: `<u8 type><u32 LE length><payload>`.
 - `key`: Linux evdev code; server maps via uinput/ydotool.
 
 Server applies input to the virtual display's coordinate space only.
+
+## Output removal (`0x24` / `0x26`)
+
+Removing a virtual output that a panel is currently streaming evicts that
+panel: the server sends it `0x26` *before* removing the output (so the notice
+beats the capture EOF), the client closes its window and must not reconnect,
+and the server then removes the output and ends that session. Physical
+outputs are never removed.
 
 ## Codec negotiation
 

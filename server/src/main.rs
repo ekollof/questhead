@@ -40,6 +40,8 @@ const T_SELECT_OUTPUT: u8 = 0x22;
 const T_SPAWN_OUTPUT: u8 = 0x23;
 const T_REMOVE_OUTPUT: u8 = 0x24;
 const T_RESIZE_OUTPUT: u8 = 0x25;
+/// Server -> client: your output is being removed; close your window.
+const T_CLOSE_OUTPUT: u8 = 0x26;
 
 const MAX_MSG: u32 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -362,6 +364,10 @@ impl Shared {
             });
         }
     }
+
+    fn session_senders(&self) -> Vec<tokio::sync::mpsc::Sender<Ev>> {
+        self.sessions.lock().unwrap().values().cloned().collect()
+    }
 }
 
 impl Shared {
@@ -562,6 +568,9 @@ enum Cmd {
     Select(String),
     Spawn(u32, u32),
     Remove(String),
+    /// This session's output is being removed by someone else; tell the
+    /// client to close its window, then end the session.
+    CloseOutput(String),
     Resize(String, u32, u32),
     /// Change frame rate / bitrate without restarting the service.
     Retune(u32, u32),
@@ -1613,6 +1622,13 @@ async fn handle_client(
             Some(Ev::Cmd(cmd)) => {
                 match cmd {
                     Cmd::List => {}
+                    Cmd::CloseOutput(name) => {
+                        if name == current {
+                            log(format!("closing {current}: output removed"));
+                            let _ = send_msg(st.wr, T_CLOSE_OUTPUT, name.as_bytes()).await;
+                            break;
+                        }
+                    }
                     Cmd::Retune(fps, bitrate) => {
                         // Live change: rebuild the capture with the new
                         // parameters. If the codec changed, the client is told
@@ -1727,19 +1743,29 @@ async fn handle_client(
                         }
                     }
                     Cmd::Remove(name) => {
-                        if name == current {
-                            log("refusing to remove the output being streamed");
-                        } else if shared.busy(&name) {
-                            // Another panel is streaming it; deleting the output
-                            // would freeze that panel mid-session.
-                            log(format!("refusing to remove {name}: in use by another panel"));
-                        } else if remove_output(&name).await {
-                            log(format!("removed {name}"));
-                            // Hyprland drops the monitor asynchronously; give it
-                            // a moment so the outputs message below is not stale.
-                            tokio::time::sleep(Duration::from_millis(400)).await;
-                        } else {
-                            log(format!("could not remove {name}"));
+                        let outs = read_monitors().await;
+                        match outs.iter().find(|o| o.name == name) {
+                            Some(o) if o.is_virtual() => {
+                                // Evict any panel streaming it first: the close
+                                // message is queued ahead of the capture EOF
+                                // that removing the output is about to cause,
+                                // so the headset window closes itself instead
+                                // of freezing (or reconnecting) on a dead screen.
+                                for tx in shared.session_senders() {
+                                    let _ =
+                                        tx.send(Ev::Cmd(Cmd::CloseOutput(name.clone()))).await;
+                                }
+                                if remove_output(&name).await {
+                                    log(format!("removed {name}"));
+                                    // Hyprland drops the monitor asynchronously; give it
+                                    // a moment so the outputs message below is not stale.
+                                    tokio::time::sleep(Duration::from_millis(400)).await;
+                                } else {
+                                    log(format!("could not remove {name}"));
+                                }
+                            }
+                            Some(_) => log(format!("refusing to remove physical output {name}")),
+                            None => log(format!("remove: no such output {name}")),
                         }
                     }
                     Cmd::Resize(name, w, h) => {

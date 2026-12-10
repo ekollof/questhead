@@ -1,5 +1,6 @@
 package org.questhead.spatial
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -80,6 +81,9 @@ class ScreenPanel(
 
     /** Identity of the live connection; writers of dead connections retire. */
     @Volatile private var connToken: Any? = null
+
+    /** Set when the server removes this output: close, and do not reconnect. */
+    @Volatile private var evicted = false
 
     /** Modifiers latched by the Compose chips, re-applied after a reconnect. */
     private val heldPanelMods = LinkedHashSet<Int>()
@@ -202,7 +206,7 @@ class ScreenPanel(
     // ---- session ---------------------------------------------------------
 
     private fun session() {
-        while (running) {
+        while (running && !evicted) {
             var sock: Socket? = null
             val token = Any()
             connToken = token
@@ -245,6 +249,19 @@ class ScreenPanel(
 
                         Proto.T_ERROR -> {
                             Log.w(TAG, "$output server error: ${String(msg.second)}")
+                            break
+                        }
+
+                        Proto.T_CLOSE_OUTPUT -> {
+                            // Our screen is being removed on the host (e.g. ✕
+                            // in the control panel or the bar widget). Close
+                            // this window instead of freezing or reconnecting
+                            // to whatever the server hands us next.
+                            evicted = true
+                            Log.i(TAG, "$output removed by server, closing window")
+                            post {
+                                (context as? Activity)?.finishAndRemoveTask()
+                            }
                             break
                         }
                     }

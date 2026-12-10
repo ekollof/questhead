@@ -17,6 +17,7 @@ object Proto {
     const val T_SPAWN_OUTPUT = 0x23
     const val T_REMOVE_OUTPUT = 0x24
     const val T_RESIZE_OUTPUT = 0x25
+    const val T_CLOSE_OUTPUT = 0x26
 
     fun frame(type: Int, payload: ByteArray): ByteArray {
         val n = payload.size
