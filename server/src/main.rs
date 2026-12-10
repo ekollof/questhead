@@ -372,6 +372,16 @@ impl Shared {
     fn session_senders(&self) -> Vec<tokio::sync::mpsc::Sender<Ev>> {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
+
+    /// Tell every session to re-send its outputs list, so control panels
+    /// refresh when screens are created/removed by someone else.
+    fn broadcast_list(&self) {
+        for tx in self.session_senders() {
+            tokio::spawn(async move {
+                let _ = tx.send(Ev::Cmd(Cmd::List)).await;
+            });
+        }
+    }
 }
 
 impl Shared {
@@ -1806,6 +1816,7 @@ async fn handle_client(
                             if let Ok(c) = spawn_capture(&cmdline, tx.clone(), generation).await {
                                 cap = c;
                             }
+                            shared.broadcast_list();
                         } else {
                             log("spawn failed");
                         }
@@ -1825,6 +1836,7 @@ async fn handle_client(
                                 }
                                 if remove_output(&name).await {
                                     log(format!("removed {name}"));
+                                    shared.broadcast_list();
                                     // Hyprland drops the monitor asynchronously; give it
                                     // a moment so the outputs message below is not stale.
                                     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -2005,6 +2017,7 @@ async fn control_reply(line: &str, live: &Live, shared: &Shared) -> Value {
                 Some(name) => {
                     remember_output(&name);
                     log(format!("control: spawned {name} ({w}x{h})"));
+                    shared.broadcast_list();
                     json!({"ok": true, "screen": name, "width": w, "height": h})
                 }
                 None => json!({"ok": false, "error": "could not create screen"}),

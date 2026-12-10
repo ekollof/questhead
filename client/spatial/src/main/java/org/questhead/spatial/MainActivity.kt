@@ -170,6 +170,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         Log.i(TAG, "onResume hosts=${hosts.size} discovering=$discovering")
         if (!discovering) startDiscovery()
+        // Screens may have been created/removed elsewhere (bar widget, other
+        // client, eviction) while this panel was in the background.
+        if (connected != null) refreshOutputs()
     }
 
     override fun onDestroy() {
