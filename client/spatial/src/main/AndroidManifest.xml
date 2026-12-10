@@ -56,9 +56,9 @@
             android:configChanges="keyboard|keyboardHidden|screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density">
             <layout
                 android:defaultWidth="1400dp"
-                android:defaultHeight="380dp"
+                android:defaultHeight="440dp"
                 android:minWidth="900dp"
-                android:minHeight="300dp" />
+                android:minHeight="340dp" />
         </activity>
     </application>
 </manifest>

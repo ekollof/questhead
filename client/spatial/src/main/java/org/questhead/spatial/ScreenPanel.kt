@@ -460,10 +460,10 @@ class ScreenPanel(
     private fun text(s: String) {
         // Batch fast taps into one text message (one ydotool invocation on
         // the host) instead of spawning a process per character; flushed
-        // after 120ms idle or before any key/button send.
+        // after 40ms idle or before any key/button send.
         synchronized(pendingText) { pendingText.append(s) }
         textHandler.removeCallbacks(flushTextRunnable)
-        textHandler.postDelayed(flushTextRunnable, 120)
+        textHandler.postDelayed(flushTextRunnable, 40)
     }
 
     // Hardware keys (desk keyboard, Bluetooth, controllers) as real evdev

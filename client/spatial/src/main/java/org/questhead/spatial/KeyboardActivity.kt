@@ -32,10 +32,12 @@ import androidx.compose.ui.unit.sp
 class KeyboardActivity : ComponentActivity() {
 
     private val kbMods = mutableStateListOf<Int>()
+    private var outputName = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val output = intent.getStringExtra("output") ?: ""
+        outputName = output
         ScreenRegistry.registerKeyboard(this)
 
         setContent {
@@ -74,7 +76,7 @@ class KeyboardActivity : ComponentActivity() {
                             )
                         }
                         FullKeyboard(
-                            getPanel = { ScreenRegistry.activePanel },
+                            getPanel = { ScreenRegistry.panelFor(output) },
                             mods = kbMods,
                             initialLayout = layoutIndexForLocale(LocalConfiguration.current),
                         )
@@ -86,7 +88,7 @@ class KeyboardActivity : ComponentActivity() {
 
     override fun onDestroy() {
         // Release modifiers this keyboard latched, like the screen chips do.
-        val panel = ScreenRegistry.activePanel
+        val panel = ScreenRegistry.panelFor(outputName)
         for (code in kbMods) panel?.pointerKeyUp(code)
         kbMods.clear()
         ScreenRegistry.unregisterKeyboard(this)

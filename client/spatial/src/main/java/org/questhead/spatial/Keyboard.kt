@@ -3,6 +3,8 @@ package org.questhead.spatial
 import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -278,7 +280,7 @@ private fun KbRow(content: @Composable RowScope.() -> Unit) {
 
 @Composable
 private fun RowScope.KbSpacer(weight: Float) {
-    Box(Modifier.weight(weight).height(42.dp))
+    Box(Modifier.weight(weight).height(50.dp))
 }
 
 @Composable
@@ -289,10 +291,13 @@ private fun RowScope.KbKey(
     active: Boolean = false,
     onTap: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     Surface(
-        color = if (active) Color(0xFF2E4A3C) else Color(0xFF23232F),
+        color = if (active || pressed) Color(0xFF2E7D6B) else Color(0xFF23232F),
         shape = RoundedCornerShape(6.dp),
-        modifier = Modifier.weight(weight).height(42.dp).clickable { onTap() },
+        modifier = Modifier.weight(weight).height(50.dp)
+            .clickable(interactionSource = interaction, indication = null) { onTap() },
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),

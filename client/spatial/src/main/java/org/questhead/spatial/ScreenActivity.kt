@@ -55,7 +55,7 @@ class ScreenActivity : ComponentActivity() {
 
     fun attachPanel(panel: ScreenPanel?) {
         screenPanel = panel
-        ScreenRegistry.activePanel = panel
+        ScreenRegistry.setPanel(output, panel)
     }
 
     /** Open the detached floating keyboard panel next to this screen window. */
@@ -78,7 +78,7 @@ class ScreenActivity : ComponentActivity() {
                 android.graphics.Rect(
                     0, 0,
                     (1400f * density).toInt(),
-                    (380f * density).toInt(),
+                    (440f * density).toInt(),
                 )
             )
         startActivity(i, opts.toBundle())
