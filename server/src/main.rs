@@ -1685,6 +1685,9 @@ async fn handle_client(
                             log("refusing to remove the output being streamed");
                         } else if remove_output(&name).await {
                             log(format!("removed {name}"));
+                            // Hyprland drops the monitor asynchronously; give it
+                            // a moment so the outputs message below is not stale.
+                            tokio::time::sleep(Duration::from_millis(400)).await;
                         } else {
                             log(format!("could not remove {name}"));
                         }

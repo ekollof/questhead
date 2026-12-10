@@ -262,6 +262,9 @@ class MainActivity : ComponentActivity() {
         val host = connected ?: return
         busy = true
         withSession(host) { input, out ->
+            // The handshake already queues an outputs message; drain it so the
+            // reply we apply is the one for this command.
+            readOutputs(input)
             Proto.write(
                 out, Proto.T_SPAWN_OUTPUT,
                 JSONObject().put("width", width).put("height", height)
@@ -281,6 +284,8 @@ class MainActivity : ComponentActivity() {
     private fun removeOnServer(name: String) {
         val host = connected ?: return
         withSession(host) { input, out ->
+            // Drain the handshake's outputs message; the next one is the reply.
+            readOutputs(input)
             Proto.write(
                 out, Proto.T_REMOVE_OUTPUT,
                 JSONObject().put("name", name).toString().toByteArray(),

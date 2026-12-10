@@ -99,40 +99,9 @@ class ScreenPanel(
             }
         })
 
-        surface.setOnTouchListener { v, e -> onTouch(v, e) }
-        surface.setOnHoverListener { v, e -> onHover(v, e) }
-        // Ray clicks can arrive as mouse-generic events in a spatial window
-        // (Compose sees them, the embedded View does not always get ACTION_DOWN).
-        surface.setOnGenericMotionListener { v, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_BUTTON_PRESS,
-                MotionEvent.ACTION_BUTTON_RELEASE -> {
-                    val b = when (e.actionButton) {
-                        MotionEvent.BUTTON_SECONDARY -> 3
-                        MotionEvent.BUTTON_TERTIARY -> 2
-                        else -> 1
-                    }
-                    Log.i("QHSpatial", "generic button $b down=${e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS}")
-                    button(b, e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
-                    true
-                }
-
-                MotionEvent.ACTION_HOVER_MOVE -> {
-                    val (nx, ny) = norm(v, e)
-                    ring.at(nx, ny)
-                    moveTo(nx, ny)
-                    true
-                }
-
-                MotionEvent.ACTION_SCROLL -> {
-                    val dy = -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f
-                    if (dy != 0f) scrollBy(dy)
-                    true
-                }
-
-                else -> false
-            }
-        }
+        // Pointer input lives in the Compose overlay (ScreenActivity). The
+        // embedded SurfaceView must not also handle it, or a tap is sent twice
+        // and the View's hold-to-drag leaves a button stuck down.
         isFocusable = true
         isFocusableInTouchMode = true
         requestFocus()
