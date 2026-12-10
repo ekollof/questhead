@@ -5,6 +5,9 @@ logs/
 .local/
 client/.gradle/
 client/app/build/
+client/spatial/build/
+client/spatialsk/build/
+client/spike/build/
 client/build/
 *.apk
 !client/app/build/outputs/apk/debug/.gitkeep
