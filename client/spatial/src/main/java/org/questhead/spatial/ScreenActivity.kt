@@ -1,18 +1,12 @@
 package org.questhead.spatial
 
 import android.app.Activity
-import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -27,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -39,7 +32,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -63,6 +55,33 @@ class ScreenActivity : ComponentActivity() {
 
     fun attachPanel(panel: ScreenPanel?) {
         screenPanel = panel
+        ScreenRegistry.activePanel = panel
+    }
+
+    /** Open the detached floating keyboard panel next to this screen window. */
+    fun openKeyboard(output: String) {
+        if (ScreenRegistry.keyboardOpen()) {
+            ScreenRegistry.bringKeyboardFront()
+            return
+        }
+        val i = Intent(this, KeyboardActivity::class.java).apply {
+            putExtra("output", output)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                    or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
+            )
+        }
+        val density = resources.displayMetrics.density
+        val opts = android.app.ActivityOptions.makeBasic()
+            .setLaunchBounds(
+                android.graphics.Rect(
+                    0, 0,
+                    (1400f * density).toInt(),
+                    (380f * density).toInt(),
+                )
+            )
+        startActivity(i, opts.toBundle())
     }
 
     /** Take shell focus when the ray enters, so the stick scrolls this panel. */
@@ -132,6 +151,7 @@ class ScreenActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        ScreenRegistry.closeKeyboard()
         ScreenRegistry.remove(output)
         super.onDestroy()
     }
@@ -142,14 +162,6 @@ private fun ScreenContent(host: String, port: Int, output: String) {
     val context = LocalContext.current
     val panel = remember { mutableStateOf<ScreenPanel?>(null) }
     val mods = remember { mutableStateListOf<Int>() }
-    val keyboard = remember {
-        KeyboardSink(
-            context,
-            onBackspace = { panel.value?.pointerBackspace() },
-            onText = { panel.value?.pointerText(it) },
-            onEnter = { panel.value?.pointerKey(28, mods) },
-        )
-    }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -245,13 +257,6 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                     }
                 },
             )
-            // Invisible IME sink: focusing it summons the Horizon system
-            // keyboard, which the OS places in front of the user at an
-            // angle in the active locale's layout.
-            AndroidView(
-                factory = { keyboard.view },
-                modifier = Modifier.size(1.dp).alpha(0f),
-            )
         }
 
         Row(
@@ -262,8 +267,8 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            KeyChip("⌨") { keyboard.show() }
-            KeyChip("⌨✕") { keyboard.hide() }
+            KeyChip("⌨") { (context as? ScreenActivity)?.openKeyboard(output) }
+            KeyChip("⌨✕") { ScreenRegistry.closeKeyboard() }
             KeyChip("▲") { panel.value?.pointerScrollPage(120f) }
             KeyChip("▼") { panel.value?.pointerScrollPage(-120f) }
             KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
@@ -313,96 +318,6 @@ private fun ModChip(label: String, code: Int, mods: MutableList<Int>, panel: Scr
     }
 }
 
-/**
- * Hidden EditText that summons the Horizon OS keyboard. The OS places that
- * keyboard in front of the user at an angle, in the active locale's layout
- * — an app panel cannot set its own pitch, so this is the supported way to
- * get a floating angled keyboard. A normal text variation (not the old
- * visible-password one) so it presents as the regular keyboard. Only the
- * diff between successive field values is replayed to the host, so
- * backspace and IME composition behave like typing on the remote machine.
- */
-private class KeyboardSink(
-    context: Context,
-    private val onBackspace: () -> Unit,
-    private val onText: (String) -> Unit,
-    private val onEnter: () -> Unit,
-) {
-    val view = EditText(context).apply {
-        setSingleLine(true)
-        imeOptions = EditorInfo.IME_ACTION_DONE
-        inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        alpha = 0f
-    }
 
-    private val imm =
-        context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-    private var last = ""
-    private var suppress = false
-
-    init {
-        // Do not steal focus (and pop the keyboard) when the window opens.
-        view.isFocusable = false
-        view.isFocusableInTouchMode = false
-        view.clearFocus()
-
-        view.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(e: Editable?) {
-                if (suppress) return
-                val now = e?.toString() ?: return
-                diff(last, now)
-                last = now
-                if (now.length > 32) reset()
-            }
-        })
-        view.setOnEditorActionListener { _, _, _ ->
-            onEnter()
-            reset()
-            true
-        }
-    }
-
-    fun show() {
-        view.isFocusable = true
-        view.isFocusableInTouchMode = true
-        view.requestFocus()
-        view.post { imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
-    }
-
-    fun hide() {
-        imm.hideSoftInputFromWindow(view.windowToken, 0)
-        view.clearFocus()
-        view.isFocusable = false
-        reset()
-    }
-
-    fun reset() {
-        suppress = true
-        view.setText("")
-        suppress = false
-        last = ""
-    }
-
-    /** Replay the shortest edit: deletions first, then inserted text. */
-    private fun diff(before: String, after: String) {
-        if (before == after) return
-        var prefix = 0
-        val max = minOf(before.length, after.length)
-        while (prefix < max && before[prefix] == after[prefix]) prefix++
-        var suffix = 0
-        while (suffix < max - prefix &&
-            before[before.length - 1 - suffix] == after[after.length - 1 - suffix]
-        ) {
-            suffix++
-        }
-        val removed = before.length - prefix - suffix
-        val added = after.substring(prefix, after.length - suffix)
-        repeat(removed) { onBackspace() }
-        if (added.isNotEmpty()) onText(added)
-    }
-}
 
 
