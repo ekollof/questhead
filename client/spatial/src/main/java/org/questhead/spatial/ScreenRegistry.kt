@@ -12,6 +12,11 @@ object ScreenRegistry {
 
     private val windows = mutableMapOf<String, ScreenActivity>()
 
+    /** The ScreenPanel of the most recently attached screen window. */
+    var activePanel: ScreenPanel? = null
+
+    private var keyboard: KeyboardActivity? = null
+
     fun add(name: String) {
         if (!open.contains(name)) open.add(name)
     }
@@ -26,6 +31,30 @@ object ScreenRegistry {
         windows.remove(name)
     }
 
+    fun registerKeyboard(activity: KeyboardActivity) {
+        keyboard = activity
+    }
+
+    fun unregisterKeyboard(activity: KeyboardActivity) {
+        if (keyboard === activity) keyboard = null
+    }
+
+    fun keyboardOpen(): Boolean = keyboard != null
+
+    fun bringKeyboardFront() {
+        keyboard?.let { a ->
+            a.startActivity(
+                android.content.Intent(a, KeyboardActivity::class.java)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            )
+        }
+    }
+
+    fun closeKeyboard() {
+        keyboard?.finishAndRemoveTask()
+        keyboard = null
+    }
+
     /** Finish the window streaming this screen, if one is open. */
     fun close(name: String) {
         windows.remove(name)?.finishAndRemoveTask()
@@ -37,6 +66,7 @@ object ScreenRegistry {
         val all = windows.values.toList()
         windows.clear()
         open.clear()
+        closeKeyboard()
         for (a in all) a.finishAndRemoveTask()
     }
 }
