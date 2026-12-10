@@ -21,6 +21,7 @@ import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -88,6 +89,11 @@ class ScreenPanel(
     private var videoW = 1920
     private var videoH = 1080
 
+    /** Bounded frame queue between socket reader and decoder thread. */
+    private val frameQueue = LinkedBlockingQueue<ByteArray>(16)
+    private var needKey = true
+    private var droppedFrames = 0L
+
     /** Identity of the live connection; writers of dead connections retire. */
     @Volatile private var connToken: Any? = null
 
@@ -124,6 +130,7 @@ class ScreenPanel(
 
     fun start() {
         thread(name = "qh-panel-$output") { session() }
+        thread(name = "qh-decode-$output") { decodeLoop() }
     }
 
     // ---- Compose input bridge --------------------------------------------
@@ -256,7 +263,17 @@ class ScreenPanel(
                             post { startDecoderIfReady() }
                         }
 
-                        Proto.T_VIDEO -> feed(msg.second)
+                        Proto.T_VIDEO -> {
+                            val pkt = msg.second
+                            val isKey = pkt.size > 8 && (pkt[8].toInt() and 1) != 0
+                            if (!frameQueue.offer(pkt)) {
+                                if (isKey) {
+                                    while (!frameQueue.offer(pkt)) frameQueue.poll()
+                                } else {
+                                    droppedFrames++
+                                }
+                            }
+                        }
 
                         Proto.T_ERROR -> {
                             Log.w(TAG, "$output server error: ${String(msg.second)}")
@@ -281,6 +298,7 @@ class ScreenPanel(
                 if (running) Log.w(TAG, "$output session ended: ${e.message}")
             } finally {
                 releaseDecoder()
+                frameQueue.clear()
                 outbox.clear()
                 try {
                     sock?.close()
@@ -311,6 +329,7 @@ class ScreenPanel(
                 dec.configure(fmt, surface.holder.surface, null, 0)
                 dec.start()
                 decoder = dec
+                needKey = true
                 Log.i(TAG, "$output decoder $mime ${videoW}x$videoH")
             } catch (e: Exception) {
                 Log.e(TAG, "$output decoder failed", e)
@@ -338,13 +357,17 @@ class ScreenPanel(
         val key = (packet[8].toInt() and 1) != 0
         synchronized(decoderLock) {
             val dec = decoder ?: return@synchronized
+            if (needKey && !key) return@synchronized
             try {
-                var idx = -1
-                val deadline = SystemClock.uptimeMillis() + 200
-                do {
-                    idx = dec.dequeueInputBuffer(5000)
-                } while (idx < 0 && SystemClock.uptimeMillis() < deadline)
-                if (idx < 0) return@synchronized
+                val idx = dec.dequeueInputBuffer(10000)
+                if (idx < 0) {
+                    // Decoder starved: drop forward to the next keyframe
+                    // instead of blocking the decode thread (and, through
+                    // the queue, growing latency without bound).
+                    needKey = !key
+                    droppedFrames++
+                    return@synchronized
+                }
                 val buf = dec.getInputBuffer(idx) ?: return@synchronized
                 buf.clear()
                 val n = minOf(packet.size - 9, buf.remaining())
@@ -353,15 +376,33 @@ class ScreenPanel(
                     idx, 0, n, pts,
                     if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
                 )
+                if (key) needKey = false
                 val info = MediaCodec.BufferInfo()
+                var first = true
                 while (true) {
-                    val o = dec.dequeueOutputBuffer(info, 0)
-                    if (o < 0) break
-                    dec.releaseOutputBuffer(o, true)
+                    val o = dec.dequeueOutputBuffer(info, if (first) 5000 else 0)
+                    first = false
+                    if (o >= 0) {
+                        dec.releaseOutputBuffer(o, true)
+                    } else {
+                        break
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "$output feed: ${e.message}")
             }
+        }
+    }
+
+    /** Decode loop: session thread only enqueues, never waits on the codec. */
+    private fun decodeLoop() {
+        while (running) {
+            val packet = try {
+                frameQueue.poll(200, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                break
+            } ?: continue
+            feed(packet)
         }
     }
 

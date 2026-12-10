@@ -171,6 +171,18 @@ private fun ScreenContent(host: String, port: Int, output: String) {
     val panel = remember { mutableStateOf<ScreenPanel?>(null) }
     val mods = remember { mutableStateListOf<Int>() }
 
+    // One-shot modifiers: after a normal chip key/click consumes them,
+    // release so Ctrl/Shift don't stick for the next action.
+    fun releaseChipMods() {
+        val p = panel.value ?: return
+        for (c in mods.toList()) p.pointerKeyUp(c)
+        mods.clear()
+    }
+    fun tapKey(code: Int) {
+        panel.value?.pointerKey(code, mods)
+        releaseChipMods()
+    }
+
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -279,16 +291,16 @@ private fun ScreenContent(host: String, port: Int, output: String) {
             KeyChip("⌨✕") { ScreenRegistry.closeKeyboard() }
             KeyChip("▲") { panel.value?.pointerScrollPage(120f) }
             KeyChip("▼") { panel.value?.pointerScrollPage(-120f) }
-            KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
-            KeyChip("Tab") { panel.value?.pointerKey(15, mods) }
-            KeyChip("⏎") { panel.value?.pointerKey(28, mods) }
-            KeyChip("←") { panel.value?.pointerKey(105, mods) }
-            KeyChip("↑") { panel.value?.pointerKey(103, mods) }
-            KeyChip("↓") { panel.value?.pointerKey(108, mods) }
-            KeyChip("→") { panel.value?.pointerKey(106, mods) }
-            KeyChip("L") { panel.value?.pointerClick(1) }
-            KeyChip("M") { panel.value?.pointerClick(2) }
-            KeyChip("R") { panel.value?.pointerClick(3) }
+            KeyChip("Esc") { tapKey(1) }
+            KeyChip("Tab") { tapKey(15) }
+            KeyChip("⏎") { tapKey(28) }
+            KeyChip("←") { tapKey(105) }
+            KeyChip("↑") { tapKey(103) }
+            KeyChip("↓") { tapKey(108) }
+            KeyChip("→") { tapKey(106) }
+            KeyChip("L") { panel.value?.pointerClick(1); releaseChipMods() }
+            KeyChip("M") { panel.value?.pointerClick(2); releaseChipMods() }
+            KeyChip("R") { panel.value?.pointerClick(3); releaseChipMods() }
             ModChip("Ctrl", 29, mods, panel.value)
             ModChip("Alt", 56, mods, panel.value)
             ModChip("Super", 125, mods, panel.value)

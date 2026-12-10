@@ -129,12 +129,20 @@ fun FullKeyboard(
     var layoutIdx by remember { mutableStateOf(initialLayout.coerceIn(0, LAYOUTS.lastIndex)) }
     val layout = LAYOUTS[layoutIdx]
 
+    fun releaseAllMods() {
+        val p = getPanel() ?: return
+        for (code in mods.toList()) p.pointerKeyUp(code)
+        mods.clear()
+    }
+
     fun sendText(s: String) {
         getPanel()?.pointerText(s)
         shift = false
+        releaseAllMods()
     }
     fun sendKey(code: Int) {
         getPanel()?.pointerKey(code, mods)
+        releaseAllMods()
     }
     fun glyph(kc: KbChar) {
         val c = when {
@@ -154,6 +162,7 @@ fun FullKeyboard(
     }
     fun backspace() {
         getPanel()?.pointerBackspace()
+        releaseAllMods()
     }
 
     Column(
