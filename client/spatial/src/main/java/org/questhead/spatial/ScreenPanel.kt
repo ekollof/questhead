@@ -398,10 +398,16 @@ class ScreenPanel(
                 return@synchronized
             }
             // A key/button must land at the *current* pointer, not behind a
-            // backlog of stale moves: keep only the most recent queued move.
+            // backlog of stale moves: keep only the most recent queued move,
+            // but preserve every queued non-move item in order. (Dropping
+            // them here ate key-downs whose key-up arrived right behind —
+            // taps like Enter/backspace vanished while their ups were sent.)
             val drained = ArrayList<String>()
             outbox.drainTo(drained)
             drained.lastOrNull { it.contains("\"t\":\"move\"") }?.let { outbox.offer(it) }
+            for (item in drained) {
+                if (!item.contains("\"t\":\"move\"")) outbox.offer(item)
+            }
             if (outbox.remainingCapacity() == 0) outbox.poll()
             outbox.offer(s)
         }

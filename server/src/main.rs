@@ -1420,8 +1420,11 @@ async fn input_loop(
             Ok(v) => {
                 n += 1;
                 // Visible proof that input arrives; silence here means the
-                // problem is on the client side, not in injection.
-                if n <= 5 || n % 25 == 0 {
+                // problem is on the client side, not in injection. Moves are
+                // sampled (they flood), but keys/text/buttons always log —
+                // a missing key tap must be diagnosable from the journal.
+                let kind = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
+                if n <= 5 || n % 25 == 0 || kind != "move" {
                     log(format!("input #{n}: {v}"));
                 }
                 let g = *geom.lock().unwrap();
