@@ -71,8 +71,12 @@ impl Codec {
 }
 
 fn log(msg: impl AsRef<str>) {
-    println!("[questhead] {}", msg.as_ref());
-    let _ = std::io::stdout().flush();
+    // Never panic on a broken stdout pipe (the serve wrapper pipes us
+    // through tee; if tee dies, println! would abort the process — exactly
+    // when the shutdown/watchdog paths most need to keep running).
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "[questhead] {}", msg.as_ref());
+    let _ = out.flush();
 }
 
 // ---- args -------------------------------------------------------------------
@@ -1246,20 +1250,76 @@ async fn inject(
 
 /// Release the given keys (and always the mouse buttons), so closing a panel
 /// mid-drag or with a latched modifier cannot leave anything stuck on the
-/// host. Only this session's own held modifiers are passed in; releasing
-/// every modifier would undo another panel's latch.
+/// host. Only this session's own held keys are passed in; releasing every
+/// modifier would undo another panel's latch.
+///
+/// ydotool takes each key as its own argument (`key 125:0 29:0`); joining
+/// them into one space-separated argument releases only the first code —
+/// that is how Super stayed down while every other code looked "released".
 async fn release_keys(codes: &[u64]) {
-    let mut all: Vec<u64> = codes.to_vec();
-    all.extend([0x110, 0x111, 0x112]);
-    let joined = all
-        .iter()
-        .map(|c| format!("{c}:0"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    ydotool(&["key".into(), joined]).await;
+    let mut all: Vec<u64> = Vec::new();
+    for c in codes.iter().chain([0x110, 0x111, 0x112].iter()) {
+        if !all.contains(c) {
+            all.push(*c);
+        }
+    }
+    for chunk in all.chunks(32) {
+        let mut args: Vec<String> = vec!["key".into()];
+        args.extend(chunk.iter().map(|c| format!("{c}:0")));
+        ydotool(&args).await;
+    }
 }
 
 const MODIFIER_CODES: [u64; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
+
+/// Every key any live session currently holds down (refcounted). This is
+/// what shutdown paths release: if the process exits while a client holds
+/// Super, ydotoold keeps that virtual key down until somebody sends the
+/// key-up — process death alone does not clear the uinput device.
+fn held_registry() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u32>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u32>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn track_held(code: u64, down: bool) {
+    let mut m = held_registry().lock().unwrap();
+    if down {
+        *m.entry(code).or_insert(0) += 1;
+    } else if let Some(v) = m.get_mut(&code) {
+        *v = v.saturating_sub(1);
+        if *v == 0 {
+            m.remove(&code);
+        }
+    }
+}
+
+fn held_snapshot() -> Vec<u64> {
+    held_registry().lock().unwrap().keys().copied().collect()
+}
+
+fn clear_held(codes: &[u64]) {
+    let mut m = held_registry().lock().unwrap();
+    for c in codes {
+        m.remove(c);
+    }
+}
+
+/// Release everything that could be down: tracked held keys, all modifiers,
+/// and the mouse buttons. Safe to send key-ups for keys that are not down.
+async fn release_all_keys() {
+    let mut codes = held_snapshot();
+    codes.extend(MODIFIER_CODES);
+    release_keys(&codes).await;
+    clear_held(&codes);
+}
+
+/// Last-resort sweep used by the parent-death watchdog: every evdev code
+/// this protocol can produce, plus every button code.
+async fn sweep_all_keys() {
+    let codes: Vec<u64> = (1..=511).collect();
+    release_keys(&codes).await;
+}
 
 async fn input_loop(
     mut rd: OwnedReadHalf,
@@ -1275,12 +1335,16 @@ async fn input_loop(
     // Never inherit a stuck key from a previous session.
     if have_ydotool {
         release_keys(&MODIFIER_CODES).await;
+        clear_held(&MODIFIER_CODES);
     }
 
     loop {
         let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(3600)).await else {
             if have_ydotool {
                 release_keys(&held_keys).await;
+                for c in &held_keys {
+                    track_held(*c, false);
+                }
             }
             closed.store(true, Ordering::SeqCst);
             return;
@@ -1332,6 +1396,9 @@ async fn input_loop(
             log(format!("client refuses codec: {}", String::from_utf8_lossy(&payload)));
             if have_ydotool {
                 release_keys(&held_keys).await;
+                for c in &held_keys {
+                    track_held(*c, false);
+                }
             }
             closed.store(true, Ordering::SeqCst);
             return;
@@ -1354,6 +1421,7 @@ async fn input_loop(
                     if let Some(code) = v.get("code").and_then(|x| x.as_u64()) {
                         if code != 0 {
                             let down = v.get("down").and_then(|x| x.as_bool()).unwrap_or(true);
+                            track_held(code, down);
                             if down {
                                 if !held_keys.contains(&code) {
                                     held_keys.push(code);
@@ -2015,8 +2083,103 @@ async fn serve_on(
     }
 }
 
+// ---- key-death watchdog -----------------------------------------------------
+
+/// Parent-death watcher, run as a child copy of this binary
+/// (`--key-watchdog <server-pid>`). If the server dies abruptly (SIGKILL,
+/// panic, segfault) no cleanup code in it can run, and ydotoold would keep
+/// whatever virtual key was down — Super included — until reboot. This
+/// process notices the parent pid vanish and sweeps every key up.
+async fn key_watchdog(parent: u32) {
+    // Ignore termination signals aimed at the whole cgroup (systemd stop):
+    // the server handles those itself and releases keys gracefully. We are
+    // only here for the abrupt-death case, so swallow TERM/HUP and keep
+    // watching.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        for kind in [SignalKind::terminate(), SignalKind::hangup()] {
+            if let Ok(mut s) = signal(kind) {
+                tokio::spawn(async move {
+                    while s.recv().await.is_some() {}
+                });
+            }
+        }
+    }
+    loop {
+        if !std::path::Path::new(&format!("/proc/{parent}")).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Sweep first, log second: logging must never be able to preempt the
+    // release (e.g. a broken stdout pipe).
+    sweep_all_keys().await;
+    log(format!(
+        "key watchdog: server pid {parent} gone, released all keys"
+    ));
+    std::process::exit(0);
+}
+
+async fn spawn_key_watchdog() {
+    if !have("ydotool") {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let pid = std::process::id();
+    // Prefer a transient unit outside this service's cgroup: when systemd
+    // stops the service it SIGKILLs the whole cgroup once the wrapper
+    // exits, watchdog included — a watchdog in the same cgroup dies before
+    // it can sweep. A transient unit survives that and only exits when the
+    // server pid actually vanishes.
+    if have("systemd-run") {
+        let unit = format!("questhead-key-watchdog-{pid}");
+        let st = Command::new("systemd-run")
+            .arg("--user")
+            .arg("--collect")
+            .arg(format!("--unit={unit}"))
+            .arg(&exe)
+            .arg("--key-watchdog")
+            .arg(pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if matches!(st, Ok(s) if s.success()) {
+            log("key watchdog armed (transient unit)");
+            return;
+        }
+        log("key watchdog transient unit failed, falling back to child process");
+    }
+    match Command::new(exe)
+        .arg("--key-watchdog")
+        .arg(pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(_) => log("key watchdog armed"),
+        Err(e) => log(format!("key watchdog failed to start: {e}")),
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    // Watchdog mode: no Args, no listeners — just wait for the parent to die.
+    {
+        let mut it = std::env::args().skip(1);
+        if it.next().as_deref() == Some("--key-watchdog") {
+            if let Some(pid) = it.next().and_then(|s| s.parse::<u32>().ok()) {
+                key_watchdog(pid).await;
+            }
+            return;
+        }
+    }
+
     let args = match Args::parse() {
         Ok(a) => Arc::new(a),
         Err(e) => {
@@ -2088,8 +2251,32 @@ async fn main() {
         tokio::spawn(serve_on(l, a, s, lv));
     }
 
-    let _ = tokio::signal::ctrl_c().await;
-    log("shutting down");
+    spawn_key_watchdog().await;
+
+    // Graceful stop (systemctl sends SIGTERM): release every held key
+    // BEFORE exiting. The default SIGTERM disposition would kill us
+    // instantly and leave ydotoold holding e.g. Super down indefinitely.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut hup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => log("SIGINT received"),
+            _ = async { if let Some(s) = term.as_mut() { s.recv().await } else { std::future::pending().await } } => {
+                log("SIGTERM received")
+            }
+            _ = async { if let Some(s) = hup.as_mut() { s.recv().await } else { std::future::pending().await } } => {
+                log("SIGHUP received")
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    log("shutting down: releasing all keys");
+    release_all_keys().await;
 }
 
 #[cfg(test)]

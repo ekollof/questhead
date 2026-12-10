@@ -12,6 +12,10 @@ EnvironmentFile=-%h/.config/questhead/env
 ExecStart=@REPO@/questhead serve
 Restart=on-failure
 RestartSec=5
+# The server releases every virtual key on SIGTERM and exits promptly;
+# don't let a hung stop escalate to SIGKILL (which bypasses that cleanup —
+# the out-of-cgroup watchdog covers the targeted-kill case).
+TimeoutStopSec=10
 
 [Install]
 WantedBy=default.target

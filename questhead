@@ -136,7 +136,7 @@ cmd_serve() {
   local ip name hid log
   ip=$(host_ip); name="$(hostname)-omarchy"; hid=$(host_id)
   log="$LOG_DIR/serve-$(date +%Y%m%d-%H%M%S).log"
-  trap 'kill 0 2>/dev/null' EXIT
+  trap 'kill 0 2>/dev/null; sleep 3' EXIT
   avahi-publish-service "$name" "$SERVICE" "$PORT" \
     "name=$name" "id=$hid" proto=1 "codecs=h264,hevc" &
   echo "advertising $SERVICE on $ip:$PORT — QuestHead should list '$name'"
