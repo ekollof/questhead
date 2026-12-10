@@ -179,26 +179,20 @@ class ScreenPanel(
     fun pointerButton(b: Int, down: Boolean) = button(b, down)
 
     private var lastScrollSent = 0L
-    private var scrollAccum = 0f
-    private val scrollLock = Any()
 
-    fun pointerScroll(dy: Float) = pointerScrollAt(dy, 0f, 0f)
-
-    /** Throttled scroll for both the stick and the ▲/▼ buttons. */
-    fun pointerScrollAt(dy: Float, x: Float, y: Float) {
-        synchronized(scrollLock) { scrollAccum += dy }
+    /** Stick scroll: small arrow-key steps, ~13/s while held. */
+    fun pointerScroll(dy: Float) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastScrollSent < 300L) return
-        val delta = synchronized(scrollLock) {
-            val d = scrollAccum
-            scrollAccum = 0f
-            d
-        }
-        if (delta == 0f) return
+        if (now - lastScrollSent < 150L) return
         lastScrollSent = now
-        val step = if (delta > 0) 120f else -120f
-        Log.i(TAG, "$output scroll $step")
-        scrollBy(step)
+        val code = if (dy > 0) 103 else 108 // KEY_UP / KEY_DOWN
+        repeat(2) { keyTap(code) }
+    }
+
+    /** Chip scroll: a full page per press. */
+    fun pointerScrollPage(dy: Float) {
+        val code = if (dy > 0) 104 else 109 // KEY_PAGEUP / KEY_PAGEDOWN
+        keyTap(code)
     }
 
     fun pointerText(s: String) = text(s)
@@ -400,13 +394,6 @@ class ScreenPanel(
             send(Proto.T_INPUT, JSONObject().put("t", "move").put("x", nx).put("y", ny))
         } catch (_: Exception) {
         }
-    }
-
-    private fun scrollBy(dy: Float) {
-        // One page per send. The caller throttles to ~3 pages/second, which is
-        // a comfortable stick speed; a burst of PageDown is far too fast.
-        val code = if (dy > 0) 104 else 109 // KEY_PAGEUP / KEY_PAGEDOWN
-        keyTap(code)
     }
 
     private fun button(b: Int, down: Boolean) {

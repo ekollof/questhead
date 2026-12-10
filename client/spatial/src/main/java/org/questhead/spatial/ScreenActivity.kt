@@ -256,8 +256,8 @@ private fun ScreenContent(host: String, port: Int, output: String) {
         ) {
             KeyChip("⌨") { keyboard.show() }
             KeyChip("⌨✕") { keyboard.hide() }
-            KeyChip("▲") { panel.value?.pointerScrollAt(120f, 0.5f, 0.5f) }
-            KeyChip("▼") { panel.value?.pointerScrollAt(-120f, 0.5f, 0.5f) }
+            KeyChip("▲") { panel.value?.pointerScrollPage(120f) }
+            KeyChip("▼") { panel.value?.pointerScrollPage(-120f) }
             KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
             KeyChip("Tab") { panel.value?.pointerKey(15, mods) }
             KeyChip("⏎") { panel.value?.pointerKey(28, mods) }
