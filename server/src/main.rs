@@ -46,7 +46,7 @@ const T_CLOSE_OUTPUT: u8 = 0x26;
 const MAX_MSG: u32 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 /// Start dropping (to the next keyframe) above this much queued socket data.
-const BACKLOG_MS_LIMIT: i64 = 150;
+const BACKLOG_MS_LIMIT: i64 = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
@@ -1487,6 +1487,12 @@ impl<'a> Streamer<'a> {
             } else if self.need_key
                 || socket_backlog_ms(self.fd, self.bitrate_mbps) > BACKLOG_MS_LIMIT
             {
+                if !self.need_key {
+                    log(format!(
+                        "dropping to next keyframe: backlog {}ms",
+                        socket_backlog_ms(self.fd, self.bitrate_mbps)
+                    ));
+                }
                 self.need_key = true;
                 self.dropped += 1;
                 continue;

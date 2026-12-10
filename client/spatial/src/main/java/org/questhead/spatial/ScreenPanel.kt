@@ -93,6 +93,7 @@ class ScreenPanel(
     private val frameQueue = LinkedBlockingQueue<ByteArray>(16)
     private var needKey = true
     private var droppedFrames = 0L
+    private var decodedFrames = 0L
 
     /** Identity of the live connection; writers of dead connections retire. */
     @Volatile private var connToken: Any? = null
@@ -377,6 +378,10 @@ class ScreenPanel(
                     if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
                 )
                 if (key) needKey = false
+                decodedFrames++
+                if (decodedFrames % 600 == 0L) {
+                    Log.i(TAG, "$output decoded=$decodedFrames dropped=$droppedFrames queue=${frameQueue.size}")
+                }
                 val info = MediaCodec.BufferInfo()
                 var first = true
                 while (true) {
