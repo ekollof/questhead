@@ -75,12 +75,11 @@ class ScreenActivity : ComponentActivity() {
         // Horizon OS turns the right stick into a panel scroll before the app
         // sees joystick axes, so this is the event that actually arrives.
         if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            // Vertical only; horizontal scroll has no mapping on the server.
             val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-            val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-            val delta = if (Math.abs(v) >= Math.abs(h)) v else h
-            if (delta != 0f) {
-                Log.i("QHSpatial", "panel scroll v=$v h=$h")
-                screenPanel?.pointerScroll(delta * 400f)
+            if (v != 0f) {
+                Log.i("QHSpatial", "panel scroll v=$v")
+                screenPanel?.pointerScroll(v * 400f)
                 return true
             }
         }
@@ -123,6 +122,13 @@ class ScreenActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onPause() {
+        // A panel backgrounded mid-press/mid-latch must not leave the host
+        // button or modifier held down.
+        screenPanel?.releaseLatched()
+        super.onPause()
     }
 
     override fun onDestroy() {

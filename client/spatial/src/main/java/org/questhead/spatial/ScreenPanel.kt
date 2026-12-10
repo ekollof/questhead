@@ -7,20 +7,14 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.util.Log
-import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.LinkedBlockingQueue
@@ -55,6 +49,11 @@ class ScreenPanel(
         private const val K_ALT = 56
         private const val K_SHIFT = 42
         private const val K_SUPER = 125
+        private val LETTER_EVDEV = intArrayOf(
+            30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+            49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
+        )
+        private val DIGIT_EVDEV = intArrayOf(11, 2, 3, 4, 5, 6, 7, 8, 9, 10)
     }
 
     private val surface = SurfaceView(context)
@@ -73,16 +72,19 @@ class ScreenPanel(
     /** Reports the negotiated stream settings so the control panel can show them. */
     var onStreamInfo: ((Proto.StreamInfo) -> Unit)? = null
 
-    private var decoder: MediaCodec? = null
+    @Volatile private var decoder: MediaCodec? = null
+    private val decoderLock = Any()
     private var codec = "h264"
     private var videoW = 1920
     private var videoH = 1080
 
-    private var btnHeld = false
-    private var downAt = 0L
-    private var downX = 0f
-    private var downY = 0f
-    private val heldMods = LinkedHashSet<Int>()
+    /** Identity of the live connection; writers of dead connections retire. */
+    @Volatile private var connToken: Any? = null
+
+    /** Modifiers latched by the Compose chips, re-applied after a reconnect. */
+    private val heldPanelMods = LinkedHashSet<Int>()
+    /** Android keycodes currently held down via dispatchKeyEvent. */
+    private val heldKeys = mutableSetOf<Int>()
 
     init {
         addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -109,63 +111,6 @@ class ScreenPanel(
 
     fun start() {
         thread(name = "qh-panel-$output") { session() }
-    }
-
-    // ---- UI --------------------------------------------------------------
-
-    /** Shortcut strip: the keys a desktop needs and a ray pointer cannot give. */
-    private fun buildChips(): View {
-        val strip = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(0x99000000.toInt())
-            setPadding(8, 4, 8, 4)
-        }
-
-        fun chip(label: String, onClick: () -> Unit) {
-            strip.addView(Button(context).apply {
-                text = label
-                isAllCaps = false
-                textSize = 12f
-                minWidth = 0
-                minimumWidth = 0
-                setPadding(18, 4, 18, 4)
-                setOnClickListener { onClick() }
-            })
-        }
-
-        chip("Esc") { keyTap(K_ESC) }
-        chip("Tab") { keyTap(K_TAB) }
-        chip("⏎") { keyTap(K_ENTER) }
-        chip("←") { keyTap(K_LEFT) }
-        chip("↑") { keyTap(K_UP) }
-        chip("↓") { keyTap(K_DOWN) }
-        chip("→") { keyTap(K_RIGHT) }
-        chip("L") { click(1) }
-        chip("M") { click(2) }
-        chip("R") { click(3) }
-
-        for ((label, code) in listOf("Ctrl" to K_CTRL, "Alt" to K_ALT,
-                                     "Super" to K_SUPER, "Shift" to K_SHIFT)) {
-            strip.addView(Button(context).apply {
-                text = label
-                isAllCaps = false
-                textSize = 12f
-                minWidth = 0
-                minimumWidth = 0
-                alpha = 0.45f
-                setPadding(18, 4, 18, 4)
-                setOnClickListener {
-                    if (!heldMods.remove(code)) heldMods.add(code)
-                    alpha = if (heldMods.contains(code)) 1f else 0.45f
-                }
-            })
-        }
-
-        return HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(strip)
-        }
     }
 
     // ---- Compose input bridge --------------------------------------------
@@ -201,37 +146,52 @@ class ScreenPanel(
 
     fun pointerClick(b: Int) = click(b)
 
-    fun pointerKeyDown(code: Int) = keyRaw(code, true)
+    fun pointerKeyDown(code: Int) {
+        heldPanelMods.add(code)
+        keyRaw(code, true)
+    }
 
-    fun pointerKeyUp(code: Int) = keyRaw(code, false)
+    fun pointerKeyUp(code: Int) {
+        heldPanelMods.remove(code)
+        keyRaw(code, false)
+    }
 
-    /** Latch modifiers around one key tap, for the Compose key strip. */
+    /** Release one latched modifier (key chips just tap; they are not wrapped). */
     fun pointerKey(code: Int, mods: List<Int>) {
-        // Modifiers are already held down by the modifier chips; wrapping the
-        // tap in another down/up would release them after one key.
         keyTap(code)
     }
 
-    fun click(buttonIndex: Int) {
-        sendWithMods {
-            button(buttonIndex, true)
-            button(buttonIndex, false)
+    /** Drop a held mouse button and every latched/held key. */
+    fun releaseLatched() {
+        button(1, false)
+        heldPanelMods.toList().forEach { keyRaw(it, false) }
+        heldPanelMods.clear()
+        heldKeys.toList().forEach { code ->
+            val ev = evdevFor(code)
+            if (ev > 0) keyRaw(ev, false)
         }
+        heldKeys.clear()
     }
 
-    /** Hold the latched modifiers around one action, then release them. */
-    private fun sendWithMods(action: () -> Unit) {
-        val mods = heldMods.toList()
-        for (m in mods) keyRaw(m, true)
-        try {
-            action()
-        } finally {
-            for (m in mods.reversed()) keyRaw(m, false)
-        }
+    fun click(buttonIndex: Int) {
+        button(buttonIndex, true)
+        button(buttonIndex, false)
     }
 
     fun stop() {
+        // Queue the ups while the writer is still alive, then stop it.
+        heldKeys.toList().forEach { code ->
+            val ev = evdevFor(code)
+            if (ev > 0) keyRaw(ev, false)
+        }
+        heldKeys.clear()
+        heldPanelMods.toList().forEach { keyRaw(it, false) }
+        try {
+            Thread.sleep(50)
+        } catch (_: InterruptedException) {
+        }
         running = false
+        outbox.clear()
         try {
             socket?.close()
         } catch (_: Exception) {
@@ -242,54 +202,69 @@ class ScreenPanel(
     // ---- session ---------------------------------------------------------
 
     private fun session() {
-        var sock: Socket? = null
-        try {
-            sock = Socket()
-            sock.connect(InetSocketAddress(host, port), 4000)
-            sock.tcpNoDelay = true
-            socket = sock
-            val input = DataInputStream(sock.getInputStream())
-            val out = DataOutputStream(sock.getOutputStream())
-            outputStream = out
+        while (running) {
+            var sock: Socket? = null
+            val token = Any()
+            connToken = token
+            try {
+                sock = Socket()
+                sock.connect(InetSocketAddress(host, port), 4000)
+                sock.tcpNoDelay = true
+                socket = sock
+                val input = DataInputStream(sock.getInputStream())
+                val out = DataOutputStream(sock.getOutputStream())
+                outputStream = out
 
-            val hello = JSONObject()
-                .put("proto", 1)
-                .put("width", videoW)
-                .put("height", videoH)
-                .put("panel", android.os.Build.MODEL)
-                .put("codecs", org.json.JSONArray().put("hevc").put("h264"))
-                .put("output", output)
-            Proto.write(out, Proto.T_HELLO, hello.toString().toByteArray())
-            thread(name = "qh-panel-input-$output") { inputWriter(out) }
+                val hello = JSONObject()
+                    .put("proto", 1)
+                    .put("width", videoW)
+                    .put("height", videoH)
+                    .put("panel", android.os.Build.MODEL)
+                    .put("codecs", org.json.JSONArray().put("hevc").put("h264"))
+                    .put("output", output)
+                Proto.write(out, Proto.T_HELLO, hello.toString().toByteArray())
+                thread(name = "qh-panel-input-$output") { inputWriter(out, token) }
+                // The server released everything when the last session ended;
+                // put back modifiers the user still has latched in the UI.
+                heldPanelMods.toList().forEach { keyRaw(it, true) }
 
-            while (running) {
-                val msg = Proto.read(input) ?: break
-                when (msg.first) {
-                    Proto.T_CONFIG -> {
-                        val cfg = JSONObject(String(msg.second))
-                        codec = cfg.optString("codec", codec)
-                        videoW = cfg.optInt("width", videoW)
-                        videoH = cfg.optInt("height", videoH)
-                        Log.i(TAG, "$output config $cfg")
-                        onStreamInfo?.invoke(Proto.parseStreamInfo(cfg))
-                        post { startDecoderIfReady() }
-                    }
+                while (running && connToken === token) {
+                    val msg = Proto.read(input) ?: break
+                    when (msg.first) {
+                        Proto.T_CONFIG -> {
+                            val cfg = JSONObject(String(msg.second))
+                            codec = cfg.optString("codec", codec)
+                            videoW = cfg.optInt("width", videoW)
+                            videoH = cfg.optInt("height", videoH)
+                            Log.i(TAG, "$output config $cfg")
+                            onStreamInfo?.invoke(Proto.parseStreamInfo(cfg))
+                            post { startDecoderIfReady() }
+                        }
 
-                    Proto.T_VIDEO -> feed(msg.second)
+                        Proto.T_VIDEO -> feed(msg.second)
 
-                    Proto.T_ERROR -> {
-                        Log.w(TAG, "$output server error: ${String(msg.second)}")
-                        break
+                        Proto.T_ERROR -> {
+                            Log.w(TAG, "$output server error: ${String(msg.second)}")
+                            break
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                if (running) Log.w(TAG, "$output session ended: ${e.message}")
+            } finally {
+                releaseDecoder()
+                outbox.clear()
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
             }
-        } catch (e: Exception) {
-            if (running) Log.w(TAG, "$output session ended: ${e.message}")
-        } finally {
-            releaseDecoder()
-            try {
-                sock?.close()
-            } catch (_: Exception) {
+            if (running) {
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }
     }
@@ -298,22 +273,28 @@ class ScreenPanel(
 
     private fun startDecoderIfReady() {
         if (!surface.holder.surface.isValid) return
-        releaseDecoder()
-        val mime = if (codec == "hevc") "video/hevc" else "video/avc"
-        try {
-            val dec = MediaCodec.createDecoderByType(mime)
-            val fmt = MediaFormat.createVideoFormat(mime, videoW, videoH)
-            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            dec.configure(fmt, surface.holder.surface, null, 0)
-            dec.start()
-            decoder = dec
-            Log.i(TAG, "$output decoder $mime ${videoW}x$videoH")
-        } catch (e: Exception) {
-            Log.e(TAG, "$output decoder failed", e)
+        synchronized(decoderLock) {
+            releaseDecoderLocked()
+            val mime = if (codec == "hevc") "video/hevc" else "video/avc"
+            try {
+                val dec = MediaCodec.createDecoderByType(mime)
+                val fmt = MediaFormat.createVideoFormat(mime, videoW, videoH)
+                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                dec.configure(fmt, surface.holder.surface, null, 0)
+                dec.start()
+                decoder = dec
+                Log.i(TAG, "$output decoder $mime ${videoW}x$videoH")
+            } catch (e: Exception) {
+                Log.e(TAG, "$output decoder failed", e)
+            }
         }
     }
 
     private fun releaseDecoder() {
+        synchronized(decoderLock) { releaseDecoderLocked() }
+    }
+
+    private fun releaseDecoderLocked() {
         try {
             decoder?.stop()
             decoder?.release()
@@ -323,41 +304,43 @@ class ScreenPanel(
     }
 
     private fun feed(packet: ByteArray) {
-        val dec = decoder ?: return
         if (packet.size < 9) return
         var pts = 0L
         for (i in 7 downTo 0) pts = (pts shl 8) or (packet[i].toLong() and 0xff)
         val key = (packet[8].toInt() and 1) != 0
-        try {
-            var idx = -1
-            val deadline = SystemClock.uptimeMillis() + 200
-            do {
-                idx = dec.dequeueInputBuffer(5000)
-            } while (idx < 0 && SystemClock.uptimeMillis() < deadline)
-            if (idx < 0) return
-            val buf = dec.getInputBuffer(idx) ?: return
-            buf.clear()
-            val n = minOf(packet.size - 9, buf.remaining())
-            buf.put(packet, 9, n)
-            dec.queueInputBuffer(
-                idx, 0, n, pts,
-                if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
-            )
-            val info = MediaCodec.BufferInfo()
-            while (true) {
-                val o = dec.dequeueOutputBuffer(info, 0)
-                if (o < 0) break
-                dec.releaseOutputBuffer(o, true)
+        synchronized(decoderLock) {
+            val dec = decoder ?: return@synchronized
+            try {
+                var idx = -1
+                val deadline = SystemClock.uptimeMillis() + 200
+                do {
+                    idx = dec.dequeueInputBuffer(5000)
+                } while (idx < 0 && SystemClock.uptimeMillis() < deadline)
+                if (idx < 0) return@synchronized
+                val buf = dec.getInputBuffer(idx) ?: return@synchronized
+                buf.clear()
+                val n = minOf(packet.size - 9, buf.remaining())
+                buf.put(packet, 9, n)
+                dec.queueInputBuffer(
+                    idx, 0, n, pts,
+                    if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
+                )
+                val info = MediaCodec.BufferInfo()
+                while (true) {
+                    val o = dec.dequeueOutputBuffer(info, 0)
+                    if (o < 0) break
+                    dec.releaseOutputBuffer(o, true)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "$output feed: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "$output feed: ${e.message}")
         }
     }
 
     // ---- input -----------------------------------------------------------
 
-    private fun inputWriter(out: DataOutputStream) {
-        while (running) {
+    private fun inputWriter(out: DataOutputStream, token: Any) {
+        while (running && connToken === token) {
             val line = try {
                 outbox.poll(500, TimeUnit.MILLISECONDS)
             } catch (e: InterruptedException) {
@@ -412,10 +395,8 @@ class ScreenPanel(
     }
 
     private fun keyTap(code: Int) {
-        sendWithMods {
-            keyRaw(code, true)
-            keyRaw(code, false)
-        }
+        keyRaw(code, true)
+        keyRaw(code, false)
     }
 
     private fun text(s: String) {
@@ -425,72 +406,24 @@ class ScreenPanel(
         }
     }
 
-    private fun norm(v: View, e: MotionEvent): Pair<Float, Float> =
-        (e.x / maxOf(1, v.width)).coerceIn(0f, 1f) to
-            (e.y / maxOf(1, v.height)).coerceIn(0f, 1f)
-
-    /** Tap clicks, press-and-hold drags, move-without-hold just moves. */
-    private fun onTouch(v: View, e: MotionEvent): Boolean {
-        val (nx, ny) = norm(v, e)
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downAt = SystemClock.uptimeMillis()
-                downX = nx
-                downY = ny
-                btnHeld = false
-                ring.at(nx, ny)
-                moveTo(nx, ny)
-                postDelayed({ if (!btnHeld) { btnHeld = true; button(1, true) } }, 350)
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                ring.at(nx, ny)
-                moveTo(nx, ny)
-            }
-
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                moveTo(nx, ny)
-                val moved = Math.hypot((nx - downX).toDouble(), (ny - downY).toDouble()) > 0.02
-                if (btnHeld) {
-                    button(1, false)
-                    btnHeld = false
-                } else if (!moved && SystemClock.uptimeMillis() - downAt < 350) {
-                    button(1, true)
-                    button(1, false)
-                }
-                ring.hideSoon()
-            }
-        }
-        return true
-    }
-
-    private fun onHover(v: View, e: MotionEvent): Boolean {
-        when (e.actionMasked) {
-            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                val (nx, ny) = norm(v, e)
-                ring.at(nx, ny)
-                moveTo(nx, ny)
-            }
-
-            MotionEvent.ACTION_HOVER_EXIT -> ring.hideSoon()
-        }
-        return true
-    }
-
-    /** Hardware keys (desk keyboard, Bluetooth, controllers). */
+    // Hardware keys (desk keyboard, Bluetooth, controllers) as real evdev
+    // down/up pairs, so held keys and chords (Ctrl+C, Shift+Tab) work.
+    // Plain printable keys go as text so IME/shift produce the right glyph.
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         val code = e.keyCode
         val down = e.action == KeyEvent.ACTION_DOWN
-        if (code == KeyEvent.KEYCODE_BUTTON_A && down) {
-            button(1, true); button(1, false); return true
+        if (code == KeyEvent.KEYCODE_BUTTON_A) {
+            if (down) click(1)
+            return true
         }
-        if (code == KeyEvent.KEYCODE_BUTTON_L1 && down) {
-            button(3, true); button(3, false); return true
+        if (code == KeyEvent.KEYCODE_BUTTON_L1) {
+            if (down) click(3)
+            return true
         }
-        if (down) {
+        val plain = !e.isCtrlPressed && !e.isAltPressed && !e.isMetaPressed
+        if (down && plain && isPrintable(code)) {
             val ch = e.unicodeChar
-            val plain = !e.isCtrlPressed && !e.isAltPressed && !e.isMetaPressed
-            if (plain && ch != 0) {
+            if (ch != 0) {
                 text(String(Character.toChars(ch)))
                 return true
             }
@@ -498,30 +431,76 @@ class ScreenPanel(
         val evdev = evdevFor(code)
         if (evdev > 0) {
             if (down) {
-                sendWithMods {
-                    keyRaw(evdev, true)
-                    keyRaw(evdev, false)
-                }
+                if (heldKeys.add(code)) keyRaw(evdev, true)
+            } else if (heldKeys.remove(code)) {
+                keyRaw(evdev, false)
             }
             return true
         }
         return super.dispatchKeyEvent(e)
     }
 
-    private fun evdevFor(keyCode: Int): Int = when (keyCode) {
-        KeyEvent.KEYCODE_ENTER -> K_ENTER
-        KeyEvent.KEYCODE_DEL -> K_BACKSPACE
-        KeyEvent.KEYCODE_TAB -> K_TAB
-        KeyEvent.KEYCODE_ESCAPE -> K_ESC
-        KeyEvent.KEYCODE_DPAD_LEFT -> K_LEFT
-        KeyEvent.KEYCODE_DPAD_UP -> K_UP
-        KeyEvent.KEYCODE_DPAD_DOWN -> K_DOWN
-        KeyEvent.KEYCODE_DPAD_RIGHT -> K_RIGHT
-        KeyEvent.KEYCODE_CTRL_LEFT -> K_CTRL
-        KeyEvent.KEYCODE_ALT_LEFT -> K_ALT
-        KeyEvent.KEYCODE_SHIFT_LEFT -> K_SHIFT
-        KeyEvent.KEYCODE_META_LEFT -> K_SUPER
-        else -> 0
+    private fun isPrintable(keyCode: Int): Boolean =
+        (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) ||
+            (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) ||
+            keyCode == KeyEvent.KEYCODE_SPACE ||
+            keyCode == KeyEvent.KEYCODE_COMMA ||
+            keyCode == KeyEvent.KEYCODE_PERIOD ||
+            keyCode == KeyEvent.KEYCODE_SLASH ||
+            keyCode == KeyEvent.KEYCODE_SEMICOLON ||
+            keyCode == KeyEvent.KEYCODE_APOSTROPHE ||
+            keyCode == KeyEvent.KEYCODE_GRAVE ||
+            keyCode == KeyEvent.KEYCODE_MINUS ||
+            keyCode == KeyEvent.KEYCODE_EQUALS ||
+            keyCode == KeyEvent.KEYCODE_LEFT_BRACKET ||
+            keyCode == KeyEvent.KEYCODE_RIGHT_BRACKET ||
+            keyCode == KeyEvent.KEYCODE_BACKSLASH
+
+    // Android KeyEvent -> Linux evdev, mirroring the Views client's table.
+    private fun evdevFor(keyCode: Int): Int {
+        if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
+            return LETTER_EVDEV[keyCode - KeyEvent.KEYCODE_A]
+        }
+        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+            return DIGIT_EVDEV[keyCode - KeyEvent.KEYCODE_0]
+        }
+        return when (keyCode) {
+            KeyEvent.KEYCODE_SPACE -> 57
+            KeyEvent.KEYCODE_ENTER -> K_ENTER
+            KeyEvent.KEYCODE_DEL -> K_BACKSPACE
+            KeyEvent.KEYCODE_FORWARD_DEL -> 111
+            KeyEvent.KEYCODE_TAB -> K_TAB
+            KeyEvent.KEYCODE_ESCAPE -> K_ESC
+            KeyEvent.KEYCODE_DPAD_LEFT -> K_LEFT
+            KeyEvent.KEYCODE_DPAD_UP -> K_UP
+            KeyEvent.KEYCODE_DPAD_DOWN -> K_DOWN
+            KeyEvent.KEYCODE_DPAD_RIGHT -> K_RIGHT
+            KeyEvent.KEYCODE_MOVE_HOME -> 102
+            KeyEvent.KEYCODE_MOVE_END -> 107
+            KeyEvent.KEYCODE_PAGE_UP -> 104
+            KeyEvent.KEYCODE_PAGE_DOWN -> 109
+            KeyEvent.KEYCODE_INSERT -> 110
+            KeyEvent.KEYCODE_COMMA -> 51
+            KeyEvent.KEYCODE_PERIOD -> 52
+            KeyEvent.KEYCODE_SLASH -> 53
+            KeyEvent.KEYCODE_SEMICOLON -> 39
+            KeyEvent.KEYCODE_APOSTROPHE -> 40
+            KeyEvent.KEYCODE_GRAVE -> 41
+            KeyEvent.KEYCODE_MINUS -> 12
+            KeyEvent.KEYCODE_EQUALS -> 13
+            KeyEvent.KEYCODE_LEFT_BRACKET -> 26
+            KeyEvent.KEYCODE_RIGHT_BRACKET -> 27
+            KeyEvent.KEYCODE_BACKSLASH -> 43
+            KeyEvent.KEYCODE_CTRL_LEFT -> K_CTRL
+            KeyEvent.KEYCODE_CTRL_RIGHT -> 97
+            KeyEvent.KEYCODE_SHIFT_LEFT -> K_SHIFT
+            KeyEvent.KEYCODE_SHIFT_RIGHT -> 54
+            KeyEvent.KEYCODE_ALT_LEFT -> K_ALT
+            KeyEvent.KEYCODE_ALT_RIGHT -> 100
+            KeyEvent.KEYCODE_META_LEFT -> K_SUPER
+            KeyEvent.KEYCODE_META_RIGHT -> 126
+            else -> 0
+        }
     }
 
     /** Local cursor feedback; the streamed cursor lags by encode+network. */

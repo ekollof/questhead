@@ -1202,9 +1202,11 @@ async fn inject(
         }
         "scroll" => {
             let dy = ev.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if dy == 0.0 {
+                return;
+            }
             let steps = ((dy.abs() / 40.0).ceil() as u32).clamp(1, 10);
             let code = if dy > 0.0 { "4" } else { "5" };
-            log(format!("scroll dy={dy:.1} steps={steps} code={code}"));
             // One process for the whole burst; spawning per notch starves
             // pointer moves and makes the cursor lag behind the ray.
             let mut args: Vec<String> = vec!["click".into()];
@@ -1215,6 +1217,9 @@ async fn inject(
         }
         "key" => {
             let code = ev.get("code").and_then(|v| v.as_u64()).unwrap_or(0);
+            if code == 0 {
+                return;
+            }
             let down = ev.get("down").and_then(|v| v.as_bool()).unwrap_or(true);
             ydotool(&["key".into(), format!("{code}:{}", if down { 1 } else { 0 })]).await;
         }
@@ -1230,15 +1235,22 @@ async fn inject(
     }
 }
 
-/// Release every modifier, so closing a panel cannot leave Ctrl/Alt stuck on
-/// the host keyboard.
-async fn release_keys() {
-    ydotool(&[
-        "key".into(),
-        "42:0 54:0 29:0 97:0 56:0 100:0 125:0 126:0".into(),
-    ])
-    .await;
+/// Release the given keys (and always the mouse buttons), so closing a panel
+/// mid-drag or with a latched modifier cannot leave anything stuck on the
+/// host. Only this session's own held modifiers are passed in; releasing
+/// every modifier would undo another panel's latch.
+async fn release_keys(codes: &[u64]) {
+    let mut all: Vec<u64> = codes.to_vec();
+    all.extend([0x110, 0x111, 0x112]);
+    let joined = all
+        .iter()
+        .map(|c| format!("{c}:0"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    ydotool(&["key".into(), joined]).await;
 }
+
+const MODIFIER_CODES: [u64; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
 
 async fn input_loop(
     mut rd: OwnedReadHalf,
@@ -1249,16 +1261,17 @@ async fn input_loop(
     let have_ydotool = have("ydotool");
     let mut cal: Option<Cal> = None;
     let mut n: u64 = 0;
+    let mut held_keys: Vec<u64> = Vec::new();
 
-    // Never inherit a stuck modifier from a previous session.
+    // Never inherit a stuck key from a previous session.
     if have_ydotool {
-        release_keys().await;
+        release_keys(&MODIFIER_CODES).await;
     }
 
     loop {
         let Some((t, payload)) = read_msg(&mut rd, Duration::from_secs(3600)).await else {
             if have_ydotool {
-                release_keys().await;
+                release_keys(&held_keys).await;
             }
             closed.store(true, Ordering::SeqCst);
             return;
@@ -1309,7 +1322,7 @@ async fn input_loop(
         if t == T_REFUSE {
             log(format!("client refuses codec: {}", String::from_utf8_lossy(&payload)));
             if have_ydotool {
-                release_keys().await;
+                release_keys(&held_keys).await;
             }
             closed.store(true, Ordering::SeqCst);
             return;
@@ -1326,6 +1339,22 @@ async fn input_loop(
                     log(format!("input #{n}: {v}"));
                 }
                 let g = *geom.lock().unwrap();
+                // Remember keys this session holds down, so they can be
+                // released (and only those) when the session ends.
+                if v.get("t").and_then(|x| x.as_str()) == Some("key") {
+                    if let Some(code) = v.get("code").and_then(|x| x.as_u64()) {
+                        if code != 0 {
+                            let down = v.get("down").and_then(|x| x.as_bool()).unwrap_or(true);
+                            if down {
+                                if !held_keys.contains(&code) {
+                                    held_keys.push(code);
+                                }
+                            } else {
+                                held_keys.retain(|c| *c != code);
+                            }
+                        }
+                    }
+                }
                 inject(&v, g, have_ydotool, &mut cal).await
             }
             Err(e) => log(format!("bad input json: {e}")),
@@ -1700,6 +1729,10 @@ async fn handle_client(
                     Cmd::Remove(name) => {
                         if name == current {
                             log("refusing to remove the output being streamed");
+                        } else if shared.busy(&name) {
+                            // Another panel is streaming it; deleting the output
+                            // would freeze that panel mid-session.
+                            log(format!("refusing to remove {name}: in use by another panel"));
                         } else if remove_output(&name).await {
                             log(format!("removed {name}"));
                             // Hyprland drops the monitor asynchronously; give it

@@ -10,7 +10,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +21,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,21 +36,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -106,6 +97,7 @@ class MainActivity : ComponentActivity() {
                             onDisconnect = {
                                 connected = null
                                 outputs.clear()
+                                ScreenRegistry.closeAll()
                             },
                         )
                     }
@@ -138,7 +130,11 @@ class MainActivity : ComponentActivity() {
                 discovering = false
             }
 
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                runOnUiThread {
+                    hosts.removeAll { it.name == serviceInfo.serviceName }
+                }
+            }
 
             override fun onServiceFound(info: NsdServiceInfo) {
                 val name = info.serviceName
@@ -204,7 +200,10 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "control: ${e.message}")
-                runOnUiThread { message = "server: ${e.message}" }
+                runOnUiThread {
+                    message = "server: ${e.message}"
+                    busy = false
+                }
             }
         }
     }
@@ -250,11 +249,36 @@ class MainActivity : ComponentActivity() {
                     or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
             )
         }
-        startActivity(i)
+        // Start the panel already shaped like the monitor it mirrors. Horizon
+        // may ignore launch bounds for panels (the manifest <layout> is the
+        // fallback), but when honoured this avoids a 21:9 stream letterboxed
+        // (and stretched) into a 16:9 window.
+        val out = outputs.firstOrNull { it.name == name }
+        if (out != null && out.width > 0 && out.height > 0) {
+            val density = resources.displayMetrics.density
+            val aspect = out.aspect
+            val (wDp, hDp) = if (aspect >= 1.0) {
+                1280.0 to (1280.0 / aspect).coerceAtLeast(320.0)
+            } else {
+                (720.0 * aspect).coerceAtLeast(320.0) to 720.0
+            }
+            val opts = android.app.ActivityOptions.makeBasic()
+                .setLaunchBounds(
+                    android.graphics.Rect(
+                        0, 0,
+                        (wDp * density).toInt(),
+                        (hDp * density).toInt(),
+                    )
+                )
+            startActivity(i, opts.toBundle())
+        } else {
+            startActivity(i)
+        }
     }
 
     private fun refreshOutputs() {
         val host = connected ?: return
+        busy = true
         withSession(host) { input, _ -> applyOutputs(readOutputs(input)) }
     }
 
@@ -512,124 +536,4 @@ private fun AspectButton(label: String, busy: Boolean, onClick: () -> Unit) {
     }
 }
 
-@Composable
-private fun ScreenWindow(
-    host: String,
-    port: Int,
-    output: String,
-    onInfo: (Proto.StreamInfo) -> Unit,
-    onDrag: (Dp, Dp) -> Unit,
-) {
-    val density = LocalDensity.current
-    val panel = remember { mutableStateOf<ScreenPanel?>(null) }
-    val mods = remember { mutableStateListOf<Int>() }
-    Column(Modifier.fillMaxSize()) {
-        // Layout SDK windows are placed by the app, not draggable by the
-        // system, so this bar is the grab handle for the whole window.
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(32.dp)
-                .background(Color(0xF21C1C26))
-                .pointerInput(Unit) {
-                    detectDragGestures { change, amount ->
-                        change.consume()
-                        onDrag(
-                            with(density) { amount.x.toDp() },
-                            with(density) { amount.y.toDp() },
-                        )
-                    }
-                },
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Text(
-                "⠿  $output",
-                fontSize = 12.sp,
-                color = Color(0xFF9C9CAD),
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
-        }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                factory = { ctx ->
-                    ScreenPanel(ctx, host, port, output).also { p ->
-                        p.onStreamInfo = onInfo
-                        panel.value = p
-                        p.start()
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-                onRelease = {
-                    it.stop()
-                    panel.value = null
-                },
-            )
-            // Embedded views do not get ray presses inside a Layout SDK
-            // window; Compose does, so the whole video area is a pointer pad.
-            Box(
-                Modifier.fillMaxSize().pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        var pressed = false
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val c = event.changes.firstOrNull() ?: continue
-                            val nx = (c.position.x / size.width).coerceIn(0f, 1f)
-                            val ny = (c.position.y / size.height).coerceIn(0f, 1f)
-                            panel.value?.pointerMove(nx, ny)
-                            if (c.pressed != pressed) {
-                                pressed = c.pressed
-                                panel.value?.pointerButton(1, pressed)
-                            }
-                        }
-                    }
-                },
-            )
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .background(Color(0xF2111118))
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
-            KeyChip("Tab") { panel.value?.pointerKey(15, mods) }
-            KeyChip("⏎") { panel.value?.pointerKey(28, mods) }
-            KeyChip("←") { panel.value?.pointerKey(105, mods) }
-            KeyChip("↑") { panel.value?.pointerKey(103, mods) }
-            KeyChip("↓") { panel.value?.pointerKey(108, mods) }
-            KeyChip("→") { panel.value?.pointerKey(106, mods) }
-            KeyChip("L") { panel.value?.pointerClick(1) }
-            KeyChip("M") { panel.value?.pointerClick(2) }
-            KeyChip("R") { panel.value?.pointerClick(3) }
-            ModChip("Ctrl", 29, mods)
-            ModChip("Alt", 56, mods)
-            ModChip("Super", 125, mods)
-            ModChip("Shift", 42, mods)
-        }
-    }
-}
 
-@Composable
-private fun KeyChip(label: String, active: Boolean = false, onClick: () -> Unit) {
-    Surface(
-        color = if (active) Color(0xFF2E4A3C) else Color(0xFF23232F),
-        shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.clickable { onClick() },
-    ) {
-        Text(
-            label,
-            fontSize = 12.sp,
-            color = if (active) Palette.accent else Color(0xFFD6D6E2),
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-        )
-    }
-}
-
-@Composable
-private fun ModChip(label: String, code: Int, mods: MutableList<Int>) {
-    KeyChip(label, active = mods.contains(code)) {
-        if (!mods.remove(code)) mods.add(code)
-    }
-}
