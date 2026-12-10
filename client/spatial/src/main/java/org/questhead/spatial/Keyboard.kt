@@ -3,8 +3,7 @@ package org.questhead.spatial
 import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -291,13 +291,27 @@ private fun RowScope.KbKey(
     active: Boolean = false,
     onTap: () -> Unit,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
+    // Fire on press, like a real key switch: clickable fires on release,
+    // and ray jitter between pinch-down and pinch-up on a tilted panel
+    // cancels taps intermittently.
+    var pressed by remember { mutableStateOf(false) }
     Surface(
         color = if (active || pressed) Color(0xFF2E7D6B) else Color(0xFF23232F),
         shape = RoundedCornerShape(6.dp),
         modifier = Modifier.weight(weight).height(50.dp)
-            .clickable(interactionSource = interaction, indication = null) { onTap() },
+            .pointerInput(onTap) {
+                detectTapGestures(
+                    onPress = {
+                        pressed = true
+                        try {
+                            onTap()
+                            tryAwaitRelease()
+                        } finally {
+                            pressed = false
+                        }
+                    }
+                )
+            },
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
