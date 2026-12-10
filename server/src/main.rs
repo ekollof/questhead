@@ -403,27 +403,20 @@ impl Shared {
         self.active.lock().unwrap().get(name).copied().unwrap_or(0) > 0
     }
 
-    /// Prefer the requested output. With no request (or a stale name), start on
-    /// a physical monitor. A virtual screen is only created for an explicit
-    /// HEADLESS request or for a second panel whose screen is already busy.
-    async fn pick(&self, wanted: &str, width: u32, height: u32) -> String {
+    /// Prefer the requested output, then any free physical monitor, then any
+    /// free existing virtual screen. NEVER creates a headless output:
+    /// virtual screens are only created by explicit user action (New Screen
+    /// presets, spawn commands). If everything is busy, share an existing
+    /// output instead of spawning — two panels can capture the same
+    /// monitor, and the user can delete unwanted virtual screens knowing
+    /// they will not resurrect on the next reconnect.
+    async fn pick(&self, wanted: &str, _width: u32, _height: u32) -> String {
         let outs = read_monitors().await;
         let exists = outs.iter().any(|o| o.name == wanted);
         if exists && !self.busy(wanted) {
             return wanted.to_string();
         }
 
-        let explicit_virtual = wanted.contains("HEADLESS");
-        if !exists && !wanted.is_empty() && explicit_virtual {
-            log(format!("{wanted} no longer exists, creating a replacement"));
-            if let Some(name) = create_headless(width, height).await {
-                return name;
-            }
-        }
-        // No request, a stale name, or the requested screen is busy: use any
-        // free physical monitor before even considering a virtual screen.
-        // (Previously a busy DP-2 fell straight through to spawning a new
-        // headless output — including for transient control sessions.)
         if let Some(name) = self.free_physical(&outs) {
             if wanted.is_empty() || !exists {
                 log(format!("using physical output {name}"));
@@ -434,23 +427,25 @@ impl Shared {
             return name;
         }
 
-        // Requested screen is busy (another panel has it), or every physical
-        // monitor is taken: give this panel its own virtual screen.
         for o in outs.iter().filter(|o| o.is_virtual()) {
             if !self.busy(&o.name) {
                 log(format!("{wanted} is in use, giving this panel {}", o.name));
                 return o.name.clone();
             }
         }
-        if let Some(name) = create_headless(width, height).await {
-            log(format!("{wanted} is in use, spawned {name} for this panel"));
-            return name;
+
+        // Everything is busy (or the requested name is gone): share an
+        // existing output. Prefer the requested one, then any physical.
+        if exists {
+            log(format!("{wanted} is in use, sharing it with this panel"));
+            return wanted.to_string();
         }
-        if wanted.is_empty() {
-            outs.first().map(|o| o.name.clone()).unwrap_or_default()
-        } else {
-            wanted.to_string()
+        if let Some(o) = outs.iter().find(|o| !o.is_virtual()) {
+            log(format!("{wanted} is gone, sharing {} instead", o.name));
+            remember_output(&o.name);
+            return o.name.clone();
         }
+        outs.first().map(|o| o.name.clone()).unwrap_or_default()
     }
 
     fn free_physical(&self, outs: &[OutputInfo]) -> Option<String> {
