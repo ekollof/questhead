@@ -420,13 +420,18 @@ impl Shared {
                 return name;
             }
         }
-        if !exists || wanted.is_empty() {
-            // First screen: use a real monitor, the focused one first.
-            if let Some(name) = self.free_physical(&outs) {
+        // No request, a stale name, or the requested screen is busy: use any
+        // free physical monitor before even considering a virtual screen.
+        // (Previously a busy DP-2 fell straight through to spawning a new
+        // headless output — including for transient control sessions.)
+        if let Some(name) = self.free_physical(&outs) {
+            if wanted.is_empty() || !exists {
                 log(format!("using physical output {name}"));
-                remember_output(&name);
-                return name;
+            } else {
+                log(format!("{wanted} is in use, using physical output {name}"));
             }
+            remember_output(&name);
+            return name;
         }
 
         // Requested screen is busy (another panel has it), or every physical
