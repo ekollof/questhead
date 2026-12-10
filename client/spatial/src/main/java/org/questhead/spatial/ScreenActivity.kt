@@ -84,7 +84,7 @@ class ScreenActivity : ComponentActivity() {
                 android.graphics.Rect(
                     0, 0,
                     (1400f * density).toInt(),
-                    (440f * density).toInt(),
+                    (540f * density).toInt(),
                 )
             )
         startActivity(i, opts.toBundle())

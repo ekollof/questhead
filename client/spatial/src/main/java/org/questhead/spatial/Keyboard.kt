@@ -230,8 +230,8 @@ fun FullKeyboard(
                 val label = if (shift || caps) kc.shifted.toString() else kc.normal.toString()
                 KbKey(label) { glyph(kc) }
             }
-            KbKey("⏎", weight = 2.2f) { sendKey(28) }
-            KbSpacer(3f)
+            KbKey("⏎", weight = 3f) { sendKey(28) }
+            KbSpacer(1.8f)
             KbKey("4") { sendText("4") }
             KbKey("5") { sendText("5") }
             KbKey("6") { sendText("6") }
@@ -280,7 +280,7 @@ private fun KbRow(content: @Composable RowScope.() -> Unit) {
 
 @Composable
 private fun RowScope.KbSpacer(weight: Float) {
-    Box(Modifier.weight(weight).height(50.dp))
+    Box(Modifier.weight(weight).height(64.dp))
 }
 
 @Composable
@@ -298,7 +298,7 @@ private fun RowScope.KbKey(
     Surface(
         color = if (active || pressed) Color(0xFF2E7D6B) else Color(0xFF23232F),
         shape = RoundedCornerShape(6.dp),
-        modifier = Modifier.weight(weight).height(50.dp)
+        modifier = Modifier.weight(weight).height(64.dp)
             .pointerInput(onTap) {
                 detectTapGestures(
                     onPress = {
