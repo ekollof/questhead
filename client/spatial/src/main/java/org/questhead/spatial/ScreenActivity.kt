@@ -1,18 +1,11 @@
 package org.questhead.spatial
 
 import android.app.Activity
-import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -22,24 +15,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -142,14 +136,7 @@ private fun ScreenContent(host: String, port: Int, output: String) {
     val context = LocalContext.current
     val panel = remember { mutableStateOf<ScreenPanel?>(null) }
     val mods = remember { mutableStateListOf<Int>() }
-    val keyboard = remember {
-        KeyboardSink(
-            context,
-            onBackspace = { panel.value?.pointerBackspace() },
-            onText = { panel.value?.pointerText(it) },
-            onEnter = { panel.value?.pointerKey(28, mods) },
-        )
-    }
+    var kbOpen by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -245,11 +232,10 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                     }
                 },
             )
-            // Invisible IME sink: focusing it summons the Horizon keyboard.
-            AndroidView(
-                factory = { keyboard.view },
-                modifier = Modifier.size(1.dp).alpha(0f),
-            )
+        }
+
+        if (kbOpen) {
+            FullKeyboard(getPanel = { panel.value }, mods = mods)
         }
 
         Row(
@@ -260,8 +246,8 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            KeyChip("⌨") { keyboard.show() }
-            KeyChip("⌨✕") { keyboard.hide() }
+            KeyChip("⌨") { kbOpen = true }
+            KeyChip("⌨✕") { kbOpen = false }
             KeyChip("▲") { panel.value?.pointerScrollPage(120f) }
             KeyChip("▼") { panel.value?.pointerScrollPage(-120f) }
             KeyChip("Esc") { panel.value?.pointerKey(1, mods) }
@@ -311,90 +297,186 @@ private fun ModChip(label: String, code: Int, mods: MutableList<Int>, panel: Scr
 }
 
 /**
- * Hidden EditText that summons the Horizon OS keyboard. Only the diff between
- * successive field values is replayed to the host, so backspace and IME
- * composition behave like typing on the remote machine.
+ * Custom 104-key keyboard, replacing the hidden-EditText IME sink (which
+ * summoned Horizon's password-style keyboard). Keys send real text/evdev
+ * to the focused remote window; the Shift/Caps keys here only select the
+ * glyph layer locally, while Ctrl/Alt/Super latch on the host exactly like
+ * the modifier chips below.
  */
-private class KeyboardSink(
-    context: Context,
-    private val onBackspace: () -> Unit,
-    private val onText: (String) -> Unit,
-    private val onEnter: () -> Unit,
-) {
-    val view = EditText(context).apply {
-        setSingleLine(true)
-        imeOptions = EditorInfo.IME_ACTION_DONE
-        inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        alpha = 0f
+@Composable
+private fun FullKeyboard(getPanel: () -> ScreenPanel?, mods: MutableList<Int>) {
+    var caps by remember { mutableStateOf(false) }
+    var shift by remember { mutableStateOf(false) }
+
+    fun sendText(s: String) {
+        getPanel()?.pointerText(s)
+        shift = false
+    }
+    fun sendKey(code: Int) {
+        getPanel()?.pointerKey(code, mods)
+    }
+    fun letter(ch: Char) {
+        val c = if (shift || caps) ch.uppercaseChar() else ch
+        sendText(c.toString())
+    }
+    fun symbol(normal: Char, shifted: Char) {
+        sendText((if (shift) shifted else normal).toString())
+    }
+    fun toggleMod(code: Int) {
+        val p = getPanel() ?: return
+        if (mods.remove(code)) p.pointerKeyUp(code)
+        else {
+            mods.add(code)
+            p.pointerKeyDown(code)
+        }
+    }
+    fun backspace() {
+        getPanel()?.pointerBackspace()
     }
 
-    private val imm =
-        context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-    private var last = ""
-    private var suppress = false
-
-    init {
-        // Do not steal focus (and pop the keyboard) when the window opens.
-        view.isFocusable = false
-        view.isFocusableInTouchMode = false
-        view.clearFocus()
-
-        view.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(e: Editable?) {
-                if (suppress) return
-                val now = e?.toString() ?: return
-                diff(last, now)
-                last = now
-                if (now.length > 32) reset()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF14141C))
+            .padding(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        KbRow {
+            KbKey("Esc") { sendKey(1) }
+            listOf(59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88).forEachIndexed { i, code ->
+                KbKey("F${i + 1}") { sendKey(code) }
             }
-        })
-        view.setOnEditorActionListener { _, _, _ ->
-            onEnter()
-            reset()
-            true
+            KbKey("PrtSc", weight = 1.2f) { sendKey(99) }
+            KbKey("ScrLk", weight = 1.2f) { sendKey(70) }
+            KbKey("Pause", weight = 1.2f) { sendKey(119) }
+        }
+        KbRow {
+            for ((n, s) in listOf(
+                '`' to '~', '1' to '!', '2' to '@', '3' to '#', '4' to '$', '5' to '%',
+                '6' to '^', '7' to '&', '8' to '*', '9' to '(', '0' to ')',
+                '-' to '_', '=' to '+',
+            )) {
+                KbKey(n.toString(), sub = s.toString()) { symbol(n, s) }
+            }
+            KbKey("⌫", weight = 2f) { backspace() }
+            KbKey("Ins") { sendKey(110) }
+            KbKey("Home") { sendKey(102) }
+            KbKey("PgUp") { sendKey(104) }
+            KbKey("Num") { sendKey(69) }
+            KbKey("/") { sendText("/") }
+            KbKey("*") { sendText("*") }
+            KbKey("-") { sendText("-") }
+        }
+        KbRow {
+            KbKey("Tab", weight = 1.5f) { sendKey(15) }
+            for (ch in "qwertyuiop") {
+                val label = if (shift || caps) ch.uppercaseChar().toString() else ch.toString()
+                KbKey(label) { letter(ch) }
+            }
+            KbKey("[", sub = "{") { symbol('[', '{') }
+            KbKey("]", sub = "}") { symbol(']', '}') }
+            KbKey("\\", weight = 1.5f, sub = "|") { symbol('\\', '|') }
+            KbKey("Del") { sendKey(111) }
+            KbKey("End") { sendKey(107) }
+            KbKey("PgDn") { sendKey(109) }
+            KbKey("7") { sendText("7") }
+            KbKey("8") { sendText("8") }
+            KbKey("9") { sendText("9") }
+            KbKey("+") { sendText("+") }
+        }
+        KbRow {
+            KbKey(
+                "Caps", weight = 1.8f, active = caps,
+                onTap = { caps = !caps; sendKey(58) },
+            )
+            for (ch in "asdfghjkl") {
+                val label = if (shift || caps) ch.uppercaseChar().toString() else ch.toString()
+                KbKey(label) { letter(ch) }
+            }
+            KbKey(";", sub = ":") { symbol(';', ':') }
+            KbKey("'", sub = "\"") { symbol('\'', '"') }
+            KbKey("⏎", weight = 2.2f) { sendKey(28) }
+            KbSpacer(3f)
+            KbKey("4") { sendText("4") }
+            KbKey("5") { sendText("5") }
+            KbKey("6") { sendText("6") }
+        }
+        KbRow {
+            KbKey("Shift", weight = 2.3f, active = shift) { shift = !shift }
+            for (ch in "zxcvbnm") {
+                val label = if (shift || caps) ch.uppercaseChar().toString() else ch.toString()
+                KbKey(label) { letter(ch) }
+            }
+            KbKey(",", sub = "<") { symbol(',', '<') }
+            KbKey(".", sub = ">") { symbol('.', '>') }
+            KbKey("/", sub = "?") { symbol('/', '?') }
+            KbKey("Shift", weight = 1.8f, active = shift) { shift = !shift }
+            KbSpacer(1f)
+            KbKey("↑") { sendKey(103) }
+            KbSpacer(1f)
+            KbKey("1") { sendText("1") }
+            KbKey("2") { sendText("2") }
+            KbKey("3") { sendText("3") }
+            KbKey("⏎") { sendKey(96) }
+        }
+        KbRow {
+            KbKey("Ctrl", weight = 1.3f, active = mods.contains(29)) { toggleMod(29) }
+            KbKey("Super", weight = 1.3f, active = mods.contains(125)) { toggleMod(125) }
+            KbKey("Alt", weight = 1.3f, active = mods.contains(56)) { toggleMod(56) }
+            KbKey("Space", weight = 5f) { sendText(" ") }
+            KbKey("Alt", weight = 1.3f, active = mods.contains(100)) { toggleMod(100) }
+            KbKey("Super", weight = 1.3f, active = mods.contains(126)) { toggleMod(126) }
+            KbKey("Menu", weight = 1.3f) { sendKey(139) }
+            KbKey("Ctrl", weight = 1.3f, active = mods.contains(97)) { toggleMod(97) }
+            KbKey("←") { sendKey(105) }
+            KbKey("↓") { sendKey(108) }
+            KbKey("→") { sendKey(106) }
+            KbKey("0", weight = 2f) { sendText("0") }
+            KbKey(".") { sendText(".") }
         }
     }
+}
 
-    fun show() {
-        view.isFocusable = true
-        view.isFocusableInTouchMode = true
-        view.requestFocus()
-        view.post { imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
-    }
+@Composable
+private fun KbRow(content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        content = content,
+    )
+}
 
-    fun hide() {
-        imm.hideSoftInputFromWindow(view.windowToken, 0)
-        view.clearFocus()
-        view.isFocusable = false
-        reset()
-    }
+@Composable
+private fun RowScope.KbSpacer(weight: Float) {
+    Box(Modifier.weight(weight).height(42.dp))
+}
 
-    fun reset() {
-        suppress = true
-        view.setText("")
-        suppress = false
-        last = ""
-    }
-
-    /** Replay the shortest edit: deletions first, then inserted text. */
-    private fun diff(before: String, after: String) {
-        if (before == after) return
-        var prefix = 0
-        val max = minOf(before.length, after.length)
-        while (prefix < max && before[prefix] == after[prefix]) prefix++
-        var suffix = 0
-        while (suffix < max - prefix &&
-            before[before.length - 1 - suffix] == after[after.length - 1 - suffix]
+@Composable
+private fun RowScope.KbKey(
+    label: String,
+    weight: Float = 1f,
+    sub: String? = null,
+    active: Boolean = false,
+    onTap: () -> Unit,
+) {
+    Surface(
+        color = if (active) Color(0xFF2E4A3C) else Color(0xFF23232F),
+        shape = RoundedCornerShape(6.dp),
+        modifier = Modifier.weight(weight).height(42.dp).clickable { onTap() },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            suffix++
+            Text(
+                label,
+                fontSize = 12.sp,
+                color = if (active) Palette.accent else Color(0xFFF2F2F7),
+            )
+            if (sub != null) {
+                Text(sub, fontSize = 9.sp, color = Palette.muted)
+            }
         }
-        val removed = before.length - prefix - suffix
-        val added = after.substring(prefix, after.length - suffix)
-        repeat(removed) { onBackspace() }
-        if (added.isNotEmpty()) onText(added)
     }
 }
