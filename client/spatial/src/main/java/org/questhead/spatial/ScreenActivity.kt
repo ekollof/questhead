@@ -121,15 +121,47 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 Modifier.fillMaxSize().pointerInput(Unit) {
                     awaitPointerEventScope {
                         var pressed = false
+                        var dragging = false
+                        var pressX = 0f
+                        var pressY = 0f
                         while (true) {
                             val event = awaitPointerEvent()
                             val c = event.changes.firstOrNull() ?: continue
-                            val nx = (c.position.x / size.width).coerceIn(0f, 1f)
-                            val ny = (c.position.y / size.height).coerceIn(0f, 1f)
-                            panel.value?.pointerMove(nx, ny)
-                            if (c.pressed != pressed) {
-                                pressed = c.pressed
-                                panel.value?.pointerButton(1, pressed)
+                            val px = c.position.x
+                            val py = c.position.y
+                            val nx = (px / size.width).coerceIn(0f, 1f)
+                            val ny = (py / size.height).coerceIn(0f, 1f)
+
+                            if (c.pressed && !pressed) {
+                                // Arm a click; don't press the remote button yet.
+                                pressed = true
+                                dragging = false
+                                pressX = px
+                                pressY = py
+                                panel.value?.pointerMove(nx, ny)
+                            } else if (c.pressed && pressed) {
+                                // A real drag starts only after the ray has
+                                // moved enough; otherwise tiny jitter turns a
+                                // click into a window drag.
+                                if (!dragging &&
+                                    Math.hypot((px - pressX).toDouble(), (py - pressY).toDouble()) > 20.0
+                                ) {
+                                    dragging = true
+                                    panel.value?.pointerButton(1, true)
+                                }
+                                panel.value?.pointerMove(nx, ny)
+                            } else if (!c.pressed && pressed) {
+                                pressed = false
+                                panel.value?.pointerMove(nx, ny)
+                                if (dragging) {
+                                    panel.value?.pointerButton(1, false)
+                                } else {
+                                    panel.value?.pointerButton(1, true)
+                                    panel.value?.pointerButton(1, false)
+                                }
+                                dragging = false
+                            } else {
+                                panel.value?.pointerMove(nx, ny)
                             }
                         }
                     }
