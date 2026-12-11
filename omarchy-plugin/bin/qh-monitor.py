@@ -65,11 +65,12 @@ def display_size(serial: str) -> tuple[int, int]:
 class Pipeline(threading.Thread):
     """adb screenrecord -> ffmpeg crop/scale -> latest raw frame."""
 
-    def __init__(self, serial: str, eye: str, width: int):
+    def __init__(self, serial: str, eye: str, width: int, raw: bool = False):
         super().__init__(daemon=True)
         self.serial = serial
         self.eye = eye
         self.width = width
+        self.raw = raw
         self.stop_flag = threading.Event()
         self.lock = threading.Lock()
         self.latest: QImage | None = None
@@ -81,10 +82,15 @@ class Pipeline(threading.Thread):
         out_w = self.width
         out_h = max(2, round(out_w * disp_h / in_w / 2) * 2)
         scale = f"scale={out_w}:{out_h}"
+        # The eye buffer is pre-distortion (pincushion): without
+        # correction it looks bowed-in on a flat monitor. k1=-0.5
+        # (tuned on Quest 3 screencaps) makes panel edges straight
+        # again — what the lens does optically, done in pixels.
+        correct = "" if self.raw else "lenscorrection=cx=0.5:cy=0.5:k1=-0.5:k2=0,"
         if self.eye == "left":
-            vf = f"crop=iw/2:ih:0:0,{scale}"
+            vf = f"crop=iw/2:ih:0:0,{correct}{scale}"
         elif self.eye == "right":
-            vf = f"crop=iw/2:ih:iw/2:0,{scale}"
+            vf = f"crop=iw/2:ih:iw/2:0,{correct}{scale}"
         else:
             vf = scale
         return vf, out_w, out_h
@@ -150,7 +156,7 @@ class Pipeline(threading.Thread):
 
 
 class Monitor(QMainWindow):
-    def __init__(self, serial: str, eye: str, width: int):
+    def __init__(self, serial: str, eye: str, width: int, raw: bool = False):
         super().__init__()
         self.label = QLabel("Waiting for Quest on adb…", self)
         self.label.setAlignment(Qt.AlignCenter)
@@ -162,7 +168,7 @@ class Monitor(QMainWindow):
             + (f" · {serial}" if serial else "")
         )
         self.resize(1280, 720)
-        self.pipe = Pipeline(serial, eye, width)
+        self.pipe = Pipeline(serial, eye, width, raw)
         self.pipe.start()
         self.shown_no = 0
         self.pix = QPixmap()
@@ -204,10 +210,12 @@ def main():
     ap.add_argument("--eye", choices=["left", "right", "both"], default="left")
     ap.add_argument("--width", type=int, default=0,
                     help="output width px (default: 960 single eye, 1280 both)")
+    ap.add_argument("--raw", action="store_true",
+                    help="skip lens distortion correction (single-eye modes)")
     args = ap.parse_args()
     width = args.width or (1280 if args.eye == "both" else 960)
     app = QApplication(sys.argv)
-    win = Monitor(args.serial, args.eye, width)
+    win = Monitor(args.serial, args.eye, width, args.raw)
     win.show()
     sys.exit(app.exec())
 
