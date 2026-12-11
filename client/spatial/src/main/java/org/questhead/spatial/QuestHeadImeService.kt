@@ -58,38 +58,7 @@ class QuestHeadImeService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         layoutIdx = layoutIndexForLocale(resources.configuration.locales[0])
-        applyWindowSize()
         return buildRoot().also { rootView = it }
-    }
-
-    override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
-        super.onStartInputView(info, restarting)
-        // The system resets the IME window to its 780x355 default between
-        // sessions; re-assert our larger size every time we are shown.
-        applyWindowSize()
-    }
-
-    private fun applyWindowSize() {
-        // Horizon hands IMEs a small fixed window (780x355px measured),
-        // which makes 104 keys ~40px wide. The window honors setLayout
-        // (verified in dumpsys: Requested w/h follow the request).
-        // Re-measure after resizing: the view hierarchy was first laid
-        // out at the old size and otherwise keeps the old row widths,
-        // clipping the right-hand clusters inside the new window.
-        runCatching {
-            window?.window?.setLayout(1200, 440)
-        }
-        // The hierarchy was first measured at the full-display width the
-        // shell hands IMEs initially; without forcing a re-measure at the
-        // requested size, rows keep the old widths and the right-hand
-        // clusters clip inside the window.
-        rootView?.let { root ->
-            root.measure(
-                View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(440, View.MeasureSpec.EXACTLY),
-            )
-            root.layout(0, 0, 1200, 440)
-        }
     }
 
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
@@ -336,10 +305,10 @@ class QuestHeadImeService : InputMethodService() {
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(Color.rgb(0x14, 0x14, 0x1C))
         root.setPadding(
-            (6 * resources.displayMetrics.density).toInt(),
-            (6 * resources.displayMetrics.density).toInt(),
-            (6 * resources.displayMetrics.density).toInt(),
-            (6 * resources.displayMetrics.density).toInt(),
+            (3 * resources.displayMetrics.density).toInt(),
+            (3 * resources.displayMetrics.density).toInt(),
+            (3 * resources.displayMetrics.density).toInt(),
+            (3 * resources.displayMetrics.density).toInt(),
         )
 
         // Header: target, layout cycler, CAPS indicator, IME switcher.
@@ -482,20 +451,10 @@ class QuestHeadImeService : InputMethodService() {
             addView(keyButton(".") { typeText(".") })
         })
 
-        // Explicit panel bounds, centered in a full-window frame: the IME
-        // window is first measured at full-display width, and only an
-        // explicit width keeps row weights distributing over 1200px
-        // instead of the display width (which clipped the right-hand
-        // key clusters inside the panel).
-        val frame = android.widget.FrameLayout(this)
-        frame.addView(
-            root,
-            android.widget.FrameLayout.LayoutParams(
-                1200,
-                440,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-            ),
+        root.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
         )
-        return frame
+        return root
     }
 }
