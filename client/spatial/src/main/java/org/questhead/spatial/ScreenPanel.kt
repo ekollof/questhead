@@ -631,11 +631,17 @@ class ScreenPanel(
         }
     }
 
-    /** Local cursor feedback; the streamed cursor lags by encode+network. */
+    /** Local cursor feedback; the streamed cursor lags by encode+network.
+     *
+     *  Drawn as a reticle (hollow ring + cardinal ticks) because the
+     *  system ray dot sits exactly on the hotspot and hides the real
+     *  cursor painted into the video — with the center covered, the
+     *  ticks still show alignment on small targets like bar icons. */
     private class PointerRing(context: Context) : View(context) {
+        private val density = context.resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeCap = Paint.Cap.ROUND
             color = 0xFF29E3FF.toInt()
         }
         private var px = -1f
@@ -653,7 +659,20 @@ class ScreenPanel(
 
         override fun onDraw(canvas: Canvas) {
             if (px < 0) return
-            canvas.drawCircle(px, py, 16f, paint)
+            val r = 13f * density
+            val tickIn = r + 4f * density
+            val tickOut = r + 12f * density
+            // Dark underlay pass under the cyan pass: readable on
+            // both bright and dark video content.
+            for ((w, c) in listOf(4f * density to 0xB3000000.toInt(), 2.2f * density to 0xFF29E3FF.toInt())) {
+                paint.strokeWidth = w
+                paint.color = c
+                canvas.drawCircle(px, py, r, paint)
+                canvas.drawLine(px - tickOut, py, px - tickIn, py, paint)
+                canvas.drawLine(px + tickIn, py, px + tickOut, py, paint)
+                canvas.drawLine(px, py - tickOut, px, py - tickIn, paint)
+                canvas.drawLine(px, py + tickOut, px, py + tickIn, paint)
+            }
         }
     }
 }
