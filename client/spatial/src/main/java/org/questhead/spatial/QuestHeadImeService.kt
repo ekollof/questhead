@@ -73,9 +73,13 @@ class QuestHeadImeService : InputMethodService() {
         // Horizon hands IMEs a small fixed window (780x355px measured),
         // which makes 104 keys ~40px wide. The window honors setLayout
         // (verified in dumpsys: Requested w/h follow the request).
+        // Re-measure after resizing: the view hierarchy was first laid
+        // out at the old size and otherwise keeps the old row widths,
+        // clipping the right-hand clusters inside the new window.
         runCatching {
             window?.window?.setLayout(1200, 440)
         }
+        rootView?.requestLayout()
     }
 
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
@@ -468,6 +472,10 @@ class QuestHeadImeService : InputMethodService() {
             addView(keyButton(".") { typeText(".") })
         })
 
+        root.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
         return root
     }
 }
