@@ -781,6 +781,28 @@ fn audio_state_file() -> PathBuf {
     state_dir().join("audio-takeover")
 }
 
+/// Restore a host-sink mute recorded in the state file (by a previous,
+/// now-dead instance, or by us before an abrupt death). Returns true
+/// if a state file was found and applied. Used at startup (reconcile
+/// leftovers so a fresh session never inherits "already muted" from a
+/// dead instance) and by the key watchdog on parent death.
+fn restore_from_state_file() -> bool {
+    let state_file = audio_state_file();
+    let Ok(content) = std::fs::read_to_string(&state_file) else {
+        return false;
+    };
+    let mut lines = content.lines();
+    if let (Some(sink), Some(was)) = (lines.next(), lines.next()) {
+        let sink = sink.trim();
+        if !sink.is_empty() {
+            set_sink_mute(sink, was.trim() == "1");
+            log(format!("audio takeover: restored host sink {sink} from state file"));
+        }
+    }
+    let _ = std::fs::remove_file(&state_file);
+    true
+}
+
 impl Shared {
     /// First audio session mutes the host's default sink: the desktop
     /// goes quiet while the Quest keeps playing via the monitor tap
@@ -2112,8 +2134,10 @@ async fn handle_client(
 
     // Per-session audio (default sink monitor -> PCM frames on the Ev
     // channel). Held for the whole session; kill_on_drop ends ffmpeg
-    // when this session function returns.
-    let _audio_child = if args.audio {
+    // when this session function returns. The control panel's brief
+    // "spatial-control" sessions are not panels: no audio, no takeover.
+    let is_control = hello.get("panel").and_then(|v| v.as_str()) == Some("spatial-control");
+    let _audio_child = if args.audio && !is_control {
         spawn_audio(tx.clone())
     } else {
         None
@@ -2628,18 +2652,7 @@ async fn key_watchdog(parent: u32) {
     }
     // Audio takeover backstop first (sync, fast): if the server died
     // holding the host sink muted, restore it before anything can fail.
-    let state_file = audio_state_file();
-    if let Ok(content) = std::fs::read_to_string(&state_file) {
-        let mut lines = content.lines();
-        if let (Some(sink), Some(was)) = (lines.next(), lines.next()) {
-            let sink = sink.trim();
-            if !sink.is_empty() {
-                set_sink_mute(sink, was.trim() == "1");
-                log(format!("key watchdog: restored host sink {sink}"));
-            }
-        }
-        let _ = std::fs::remove_file(&state_file);
-    }
+    let _ = restore_from_state_file();
     // Sweep before logging: logging must never be able to preempt the
     // release (e.g. a broken stdout pipe).
     sweep_all_keys().await;
@@ -2790,6 +2803,12 @@ async fn run() {
     }
 
     spawn_key_watchdog().await;
+
+    // Reconcile a stale takeover state file from a previous instance
+    // that died (crash/restart) while holding the host sink muted:
+    // restore it now, before any session can inherit the muted sink
+    // as "already muted, nothing to restore" and strand it forever.
+    let _ = restore_from_state_file();
 
     // Graceful stop (systemctl sends SIGTERM): release every held key
     // BEFORE exiting. The default SIGTERM disposition would kill us
