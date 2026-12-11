@@ -40,6 +40,8 @@ class ScreenPanel(
 
     companion object {
         private const val TAG = "QHSpatial"
+        /** Ray-dot → cursor aim offset, panel px (see pointerMove). */
+        private const val AIM_OFFSET_PX = 48f
         private const val K_ESC = 1
         private const val K_TAB = 15
         private const val K_ENTER = 28
@@ -142,11 +144,22 @@ class ScreenPanel(
 
     // ---- Compose input bridge --------------------------------------------
 
-    /** Move the desktop pointer and the local ring together. */
+    /** Move the desktop pointer and the local ring together.
+     *
+     *  Aim offset: Horizon draws its ray dot above the panel exactly
+     *  at the ray point, hiding the host cursor hotspot under it.
+     *  Shift the mapping (and the reticle) up-left by [AIM_OFFSET_PX]
+     *  panel px so the dot floats clear of the cursor; the reticle
+     *  then marks the true click point. */
     fun pointerMove(nx: Float, ny: Float) {
-        ring.at(nx, ny)
-        moveTo(nx, ny)
+        val ox = offsetAim(nx, width)
+        val oy = offsetAim(ny, height)
+        ring.at(ox, oy)
+        moveTo(ox, oy)
     }
+
+    private fun offsetAim(n: Float, extentPx: Int): Float =
+        if (extentPx <= 0) n else (n - AIM_OFFSET_PX / extentPx).coerceIn(0f, 1f)
 
     fun pointerButton(b: Int, down: Boolean) = button(b, down)
 
