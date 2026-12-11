@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""QuestHead monitor window: a live 16:9 view of what a headset panel
-shows, meant for OBS/window capture while livestreaming.
+"""QuestHead monitor window: the realtime view THROUGH the headset —
+the composited VR scene (both panels in perspective, home
+environment, lasers, keyboard) exactly as the wearer sees it.
 
-Polls `questhead-ctl snapshot` — the server decodes the freshest
-frame of the chosen output (or the freshest panel) to a PNG — and
-displays it letterboxed on black inside a 16:9 window.
+Source: `adb exec-out screenrecord` on the host (same capture the
+shell screencap uses), decoded locally and shown left-eye in a
+black 16:9 window — meant for OBS/window capture while streaming.
+Auto-reconnects when the adb transport drops (wireless adb resets
+on headset reboot; replug/re-enable and the window recovers).
 """
 import argparse
-import json
-import os
+import re
 import subprocess
 import sys
-
-SNAPSHOT = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "questhead-snapshot.png")
-HERE = os.path.dirname(os.path.abspath(__file__))
-CTL_DEFAULT = os.path.join(HERE, "questhead-ctl")
+import threading
 
 from PySide6.QtCore import Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QGuiApplication, QPixmap  # noqa: E402
+from PySide6.QtGui import QGuiApplication, QImage, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QMainWindow  # noqa: E402
 
 # Unique Wayland app_id so the launcher script can find/float this
@@ -25,60 +24,190 @@ from PySide6.QtWidgets import QApplication, QLabel, QMainWindow  # noqa: E402
 QGuiApplication.setDesktopFileName("questhead-monitor")
 
 
+def detect_serial(want: str) -> str:
+    """First adb device in state `device`; wireless (host:port) preferred."""
+    if want:
+        return want
+    try:
+        out = subprocess.run(
+            ["adb", "devices"], capture_output=True, text=True, timeout=5
+        ).stdout
+    except Exception:
+        return ""
+    serials = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            serials.append(parts[0])
+    for s in serials:
+        if ":" in s:
+            return s
+    return serials[0] if serials else ""
+
+
+def display_size(serial: str) -> tuple[int, int]:
+    """Stereo frame size (both eyes side by side); Quest 3: 4128x2208."""
+    try:
+        out = subprocess.run(
+            ["adb", "-s", serial, "shell", "wm", "size"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        m = re.findall(r"(\d+)x(\d+)", out)
+        if m:
+            w, h = int(m[-1][0]), int(m[-1][1])
+            if w > h:  # stereo pair is wider than tall
+                return w, h
+    except Exception:
+        pass
+    return 4128, 2208
+
+
+class Pipeline(threading.Thread):
+    """adb screenrecord -> ffmpeg crop/scale -> latest raw frame."""
+
+    def __init__(self, serial: str, eye: str, width: int):
+        super().__init__(daemon=True)
+        self.serial = serial
+        self.eye = eye
+        self.width = width
+        self.stop_flag = threading.Event()
+        self.lock = threading.Lock()
+        self.latest: QImage | None = None
+        self.frame_no = 0
+        self.procs: list[subprocess.Popen] = []
+
+    def _vf(self, disp_w: int, disp_h: int) -> tuple[str, int, int]:
+        in_w = disp_w // 2 if self.eye in ("left", "right") else disp_w
+        out_w = self.width
+        out_h = max(2, round(out_w * disp_h / in_w / 2) * 2)
+        scale = f"scale={out_w}:{out_h}"
+        if self.eye == "left":
+            vf = f"crop=iw/2:ih:0:0,{scale}"
+        elif self.eye == "right":
+            vf = f"crop=iw/2:ih:iw/2:0,{scale}"
+        else:
+            vf = scale
+        return vf, out_w, out_h
+
+    def run(self):
+        while not self.stop_flag.is_set():
+            serial = detect_serial(self.serial)
+            if not serial:
+                self.stop_flag.wait(2)
+                continue
+            disp_w, disp_h = display_size(serial)
+            vf, out_w, out_h = self._vf(disp_w, disp_h)
+            frame_bytes = out_w * out_h * 3
+            adb = subprocess.Popen(
+                ["adb", "-s", serial, "exec-out", "screenrecord",
+                 "--output-format=h264", "--bit-rate", "20M", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            ff = subprocess.Popen(
+                ["ffmpeg", "-loglevel", "error", "-f", "h264", "-i", "pipe:0",
+                 "-vf", vf, "-r", "30", "-f", "rawvideo",
+                 "-pix_fmt", "bgr24", "pipe:1"],
+                stdin=adb.stdout, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            if adb.stdout:
+                adb.stdout.close()
+            self.procs = [adb, ff]
+            try:
+                while not self.stop_flag.is_set():
+                    data = ff.stdout.read(frame_bytes) if ff.stdout else b""
+                    if len(data) < frame_bytes:
+                        break
+                    img = QImage(data, out_w, out_h, out_w * 3,
+                                 QImage.Format_BGR888).copy()
+                    with self.lock:
+                        self.latest = img
+                        self.frame_no += 1
+            except Exception:
+                pass
+            finally:
+                for p in self.procs:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                self.procs = []
+            self.stop_flag.wait(1)
+
+    def stop(self):
+        self.stop_flag.set()
+        for p in self.procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def take_latest(self, since: int):
+        with self.lock:
+            if self.latest is not None and self.frame_no != since:
+                return self.latest, self.frame_no
+        return None, since
+
+
 class Monitor(QMainWindow):
-    def __init__(self, ctl: str, output: str):
+    def __init__(self, serial: str, eye: str, width: int):
         super().__init__()
-        self.ctl = ctl
-        self.output = output
-        self.pix = QPixmap()
-        self.label = QLabel("Waiting for a Quest panel…", self)
+        self.label = QLabel("Waiting for Quest on adb…", self)
         self.label.setAlignment(Qt.AlignCenter)
         self.label.setStyleSheet("background: black; color: #888888; font-size: 16px;")
         self.setCentralWidget(self.label)
         self.setStyleSheet("background: black;")
-        self.setWindowTitle("QuestHead Monitor")
+        self.setWindowTitle(
+            f"QuestHead Monitor — through the headset ({eye})"
+            + (f" · {serial}" if serial else "")
+        )
         self.resize(1280, 720)
+        self.pipe = Pipeline(serial, eye, width)
+        self.pipe.start()
+        self.shown_no = 0
+        self.pix = QPixmap()
         self.timer = QTimer(self)
-        self.timer.setInterval(700)
-        self.timer.timeout.connect(self.refresh)
+        self.timer.setInterval(33)
+        self.timer.timeout.connect(self.tick)
         self.timer.start()
-        self.refresh()
 
-    def refresh(self):
-        argv = [self.ctl, "snapshot"] + ([self.output] if self.output else [])
-        try:
-            out = subprocess.run(argv, capture_output=True, text=True, timeout=4)
-            info = json.loads(out.stdout or "{}")
-        except Exception:
-            info = {}
-        if info.get("output"):
-            self.setWindowTitle(f"QuestHead Monitor — {info['output']}")
-        pix = QPixmap(SNAPSHOT)
-        if not pix.isNull():
-            self.pix = pix
-            self.show_pix()
+    def tick(self):
+        img, no = self.pipe.take_latest(self.shown_no)
+        if img is None:
+            return
+        self.shown_no = no
+        self.pix = QPixmap.fromImage(img)
+        self.show_pix()
+        if self.label.text():
+            self.label.setText("")
 
     def show_pix(self):
         if self.pix.isNull():
             return
-        scaled = self.pix.scaled(
-            self.label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+        self.label.setPixmap(
+            self.pix.scaled(self.label.size(), Qt.KeepAspectRatio,
+                            Qt.SmoothTransformation)
         )
-        self.label.setPixmap(scaled)
-        self.label.setText("")
 
     def resizeEvent(self, event):  # noqa: N802 (Qt naming)
         super().resizeEvent(event)
         self.show_pix()
 
+    def closeEvent(self, event):
+        self.pipe.stop()
+        super().closeEvent(event)
+
 
 def main():
-    ap = argparse.ArgumentParser(description="QuestHead monitor window")
-    ap.add_argument("--output", default="", help="output name to show (default: freshest panel)")
-    ap.add_argument("--ctl", default=os.environ.get("QUESTHEAD_CTL", CTL_DEFAULT))
+    ap = argparse.ArgumentParser(description="QuestHead through-headset monitor")
+    ap.add_argument("--serial", default="", help="adb serial (default: auto-detect)")
+    ap.add_argument("--eye", choices=["left", "right", "both"], default="left")
+    ap.add_argument("--width", type=int, default=0,
+                    help="output width px (default: 960 single eye, 1280 both)")
     args = ap.parse_args()
+    width = args.width or (1280 if args.eye == "both" else 960)
     app = QApplication(sys.argv)
-    win = Monitor(args.ctl, args.output)
+    win = Monitor(args.serial, args.eye, width)
     win.show()
     sys.exit(app.exec())
 

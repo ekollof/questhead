@@ -260,23 +260,16 @@ case "${1:-status}" in
     ;;
 
   monitor)
-    # Spawn the headset-view monitor window (detached, single-instance):
-    # a 16:9 window showing what a panel sees, for OBS capture.
-    # Optional $2 = output (default: freshest panel).
-    want="${2:-}"
-    if [[ -n "$want" ]]; then
-      [[ "$want" =~ ^(HEADLESS-[0-9]+|DP-[0-9]+|HDMI-A-[0-9]+|eDP-[0-9]+)$ ]] || die "bad output"
-    fi
+    # Spawn the through-headset monitor window (detached, single
+    # instance): realtime adb screenrecord feed of the composited
+    # VR view, for OBS capture. Any argument is accepted for
+    # compatibility and ignored (the VR view is not per-output).
     plugdir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     viewer="$plugdir/bin/qh-monitor.py"
     [[ -f "$viewer" ]] || die "monitor viewer missing"
     pkill -f "qh-monitor[.]py" 2>/dev/null || true
-    if [[ -n "$want" ]]; then
-      nohup python3 "$viewer" --output "$want" >/dev/null 2>&1 &
-    else
-      nohup python3 "$viewer" >/dev/null 2>&1 &
-    fi
-    log "monitor window spawned (output=${want:-auto})"
+    nohup python3 "$viewer" >/dev/null 2>&1 &
+    log "through-headset monitor window spawned"
     # Float it at a true 16:9 (a fresh window opens tiled otherwise).
     if command -v hyprctl >/dev/null 2>&1; then
       addr=""; tries=0

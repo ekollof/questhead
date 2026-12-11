@@ -299,7 +299,7 @@ BarWidget {
 
         Button {
           text: strings.t("preview.monitor")
-          onClicked: root.runAction("monitor", root.snapshotFor)
+          onClicked: root.runAction("monitor")
         }
       }
 

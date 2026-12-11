@@ -19,7 +19,7 @@
   "tuning.codec": "Codec",
   "tuning.encoder": "Encoder",
   "error": "Command failed",
-  "preview.title": "Quest view",
+  "preview.title": "Panel preview",
   "preview.waiting": "Waiting for frame…",
   "preview.monitor": "Open monitor window"
 }
