@@ -115,6 +115,7 @@ status() {
   codec=$(read_env QH_CODEC auto)
   encoder=$(read_env QH_ENCODER auto)
   clients=0
+  outputs_live="[]"
   if live=$(ctl '{"cmd":"status"}'); then
     # A server started by hand has no systemd unit, but it is still running.
     active="active"
@@ -123,6 +124,7 @@ status() {
     codec=$(printf '%s' "$live" | jq -r '.codec // empty' 2>/dev/null || printf '%s' "$codec")
     encoder=$(printf '%s' "$live" | jq -r '.encoder // empty' 2>/dev/null || printf '%s' "$encoder")
     clients=$(printf '%s' "$live" | jq -r '.sessions // 0' 2>/dev/null || echo 0)
+    outputs_live=$(printf '%s' "$live" | jq -c '.outputs // []' 2>/dev/null || printf '[]')
   fi
 
   output=$(read_env QH_OUTPUT "$(cat "$STATE_DIR/headless" 2>/dev/null || echo '-')")
@@ -139,11 +141,12 @@ status() {
     --arg output "$output" --arg mode "${mode:-}" \
     --arg fps "$fps" --arg bitrate "$bitrate" \
     --arg codec "$codec" --arg encoder "$encoder" \
-    --arg screens "$screens" --argjson clients "${clients:-0}" \
+    --arg screens "$screens" --argjson clients "${clients:-0}" --argjson outputs "$outputs_live" \
     '{active:$active, enabled:$enabled, output:$output, mode:$mode,
       fps:($fps|tonumber? // 0), bitrate:($bitrate|tonumber? // 0),
       codec:$codec, encoder:$encoder,
       screens:($screens | if . == "" then [] else split(",") end),
+      outputs:$outputs,
       clients:$clients}'
 }
 

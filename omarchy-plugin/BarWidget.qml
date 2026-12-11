@@ -25,6 +25,8 @@ BarWidget {
   property int snapshotW: 480
   property int snapshotH: 270
   property string snapshotOutput: ""
+  /** Pinned preview output ("" = freshest session). */
+  property string snapshotFor: ""
 
   // md-cast_connected / md-cast_off
   readonly property string glyph: running ? "\u{F0119}" : "\u{F078A}"
@@ -76,7 +78,7 @@ BarWidget {
     interval: 1500
     running: root.popupOpen && root.clients > 0
     repeat: true
-    onTriggered: root.requestSnapshot()
+    onTriggered: root.requestSnapshot(root.snapshotFor)
   }
 
   function refresh() {
@@ -84,8 +86,12 @@ BarWidget {
     statusRun.start()
   }
 
-  function requestSnapshot() {
+  function requestSnapshot(forOutput) {
+    if (forOutput !== undefined) root.snapshotFor = String(forOutput || "")
     if (snapshotRun.running) return
+    var cmd = root.helper === "" ? [] : [root.helper, "snapshot"]
+    if (root.snapshotFor !== "") cmd.push(root.snapshotFor)
+    snapshotRun.command = cmd
     snapshotRun.start()
   }
 
@@ -154,6 +160,9 @@ BarWidget {
           root.snapshotH = Number(parsed.height) || 270
           root.snapshotOutput = String(parsed.output || "")
           root.snapshotTick++
+        } else if (parsed && parsed.error && root.snapshotFor !== "") {
+          // Pinned panel went away: fall back to freshest next tick.
+          root.snapshotFor = ""
         }
       } catch (e) { /* keep the last good frame */ }
     }
@@ -246,6 +255,21 @@ BarWidget {
           color: Util.alpha(Commons.Color.popups.text, 0.55)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
+        }
+
+        Row {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: root.status && root.status.outputs && root.status.outputs.length > 1
+
+          Repeater {
+            model: root.status && root.status.outputs ? root.status.outputs : []
+            Button {
+              text: String(modelData)
+              active: root.snapshotOutput === String(modelData)
+              onClicked: root.requestSnapshot(String(modelData))
+            }
+          }
         }
 
         Rectangle {
