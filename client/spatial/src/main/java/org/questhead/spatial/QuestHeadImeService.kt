@@ -62,7 +62,7 @@ class QuestHeadImeService : InputMethodService() {
         // which makes 104 keys ~40px wide. Ask the window for a larger
         // size; if the shell ignores it we simply get the default again.
         runCatching {
-            window?.window?.setLayout(950, 390)
+            window?.window?.setLayout(1200, 440)
         }
         return buildRoot().also { rootView = it }
     }
