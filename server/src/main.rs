@@ -10,7 +10,7 @@
 //! (verified 2026-12-09), but appends fine to a seekable file.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -350,6 +350,9 @@ struct Shared {
     /// is muted while any panel plays Quest audio, restored after the
     /// last one. The monitor tap is unaffected by mute (verified).
     audio_takeover: std::sync::Mutex<AudioTakeover>,
+    /// Latest frame per live session, for the bar widget's headset-view
+    /// preview (control "snapshot" decodes one on demand).
+    snapshots: std::sync::Mutex<HashMap<u64, SessionFrame>>,
 }
 
 /// Refcounted host-sink mute held by live audio sessions.
@@ -359,6 +362,17 @@ struct AudioTakeover {
     /// Sink we muted (None = not holding, or it was already muted).
     muted_sink: Option<String>,
     was_muted: bool,
+}
+
+/// Latest frames of one streaming session: every access unit since
+/// the last keyframe (first entry is the keyframe, params included
+/// per finish_au). A snapshot decodes the whole short sequence and
+/// picks its last frame — a lone P-frame alone is undecodable.
+struct SessionFrame {
+    output: String,
+    codec: Codec,
+    seq: Vec<Vec<u8>>,
+    at: Instant,
 }
 
 impl Shared {
@@ -806,6 +820,172 @@ impl Shared {
             let _ = std::fs::remove_file(audio_state_file());
             log(format!("audio takeover: restored host sink {sink}"));
         }
+    }
+}
+
+fn png_dims(path: &std::path::Path) -> Option<(u32, u32)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut ihdr = [0u8; 24];
+    f.read_exact(&mut ihdr).ok()?;
+    if &ihdr[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(ihdr[16..20].try_into().ok()?),
+        u32::from_be_bytes(ihdr[20..24].try_into().ok()?),
+    ))
+}
+
+impl Shared {
+    fn store_snapshot(&self, id: u64, output: &str, codec: Codec, au: &AccessUnit) {
+        let mut map = self.snapshots.lock().unwrap();
+        let e = map.entry(id).or_insert_with(|| SessionFrame {
+            output: output.to_string(),
+            codec,
+            seq: Vec::new(),
+            at: Instant::now(),
+        });
+        e.output = output.to_string();
+        e.codec = codec;
+        if au.key {
+            e.seq.clear();
+            e.seq.push(au.data.clone());
+            e.at = Instant::now();
+        } else if !e.seq.is_empty() {
+            // GOP is ~0.5s (~30 AUs); the cap is purely defensive
+            // against a misconfigured encoder with a huge keyint.
+            if e.seq.len() >= 900 {
+                e.seq.clear();
+            } else {
+                e.seq.push(au.data.clone());
+                e.at = Instant::now();
+            }
+        }
+    }
+
+    fn drop_snapshot(&self, id: u64) {
+        self.snapshots.lock().unwrap().remove(&id);
+    }
+
+    /// Decode the freshest session frame to a small PNG for the bar
+    /// widget's headset-view preview. `want` filters by output name
+    /// ("" = freshest overall). Writes atomically to
+    /// $XDG_RUNTIME_DIR/questhead-snapshot.png and reports its path.
+    async fn snapshot_png(&self, want: &str) -> Result<Value, String> {
+        let (codec, bytes, first_au, frame_count, output, age_ms) = {
+            let map = self.snapshots.lock().unwrap();
+            let s = map
+                .values()
+                .filter(|s| want.is_empty() || s.output == want)
+                .max_by_key(|s| s.at)
+                .ok_or_else(|| "no panel streaming".to_string())?;
+            if s.seq.is_empty() {
+                return Err("no keyframe yet".to_string());
+            }
+            let total: usize = s.seq.iter().map(Vec::len).sum();
+            let mut bytes = Vec::with_capacity(total);
+            for au in &s.seq {
+                bytes.extend_from_slice(au);
+            }
+            (
+                s.codec,
+                bytes,
+                s.seq[0].clone(),
+                s.seq.len(),
+                s.output.clone(),
+                s.at.elapsed().as_millis() as u64,
+            )
+        };
+        let dir = control_path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_in = dir.join(format!("questhead-snap-{}-{nanos}.bin", std::process::id()));
+        let tmp_out = tmp_in.with_extension("png");
+        std::fs::write(&tmp_in, &bytes).map_err(|e| format!("snapshot write: {e}"))?;
+        // Decode the whole since-keyframe sequence, keep only its
+        // last frame (a lone P-frame has no references to decode from).
+        let vf = format!("select='eq(n\\,{})',scale=480:-2", frame_count - 1);
+        let run = Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error", "-f", codec.as_str(),
+                "-i", &tmp_in.to_string_lossy(),
+                "-vf", &vf, "-frames:v", "1",
+                &tmp_out.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .output();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
+        let ok = matches!(outcome, Ok(Ok(ref o)) if o.status.success());
+        if !ok {
+            let detail = match &outcome {
+                Ok(Ok(o)) => format!(
+                    "rc={:?} stderr={}",
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Ok(Err(e)) => format!("spawn: {e}"),
+                Err(_) => "timeout".to_string(),
+            };
+            log(format!(
+                "snapshot ffmpeg {} failed: {detail} (in={}, out={}, bytes={}, out_exists={})",
+                codec.as_str(),
+                tmp_in.display(),
+                tmp_out.display(),
+                bytes.len(),
+                tmp_out.exists()
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp_in);
+        if !ok {
+            let _ = std::fs::remove_file(&tmp_out);
+            return Err("snapshot decode failed".to_string());
+        }
+        if !tmp_out.exists() {
+            // ffmpeg can exit 0 having decoded zero frames without
+            // writing output. Fall back to the keyframe alone (always
+            // standalone-decodable, at most one GOP stale).
+            log("snapshot ffmpeg: select produced no frame, retrying keyframe only");
+            if let Ok(()) = std::fs::write(&tmp_in, &first_au) {
+                let run2 = Command::new("ffmpeg")
+                    .args([
+                        "-y", "-loglevel", "error", "-f", codec.as_str(),
+                        "-i", &tmp_in.to_string_lossy(),
+                        "-frames:v", "1", "-vf", "scale=480:-2",
+                        &tmp_out.to_string_lossy(),
+                    ])
+                    .stdin(Stdio::null())
+                    .output();
+                let _ = tokio::time::timeout(Duration::from_secs(3), run2).await;
+                let _ = std::fs::remove_file(&tmp_in);
+            }
+            if !tmp_out.exists() {
+                return Err("snapshot decode produced no frame".to_string());
+            }
+        }
+        let (w, h) = png_dims(&tmp_out).unwrap_or((480, 270));
+        let snap_path = dir.join("questhead-snapshot.png");
+        if let Err(e) = std::fs::rename(&tmp_out, &snap_path) {
+            log(format!(
+                "snapshot rename {} -> {} failed: {e} (src_exists={})",
+                tmp_out.display(),
+                snap_path.display(),
+                tmp_out.exists()
+            ));
+            return Err(format!("snapshot rename: {e}"));
+        }
+        Ok(json!({
+            "ok": true,
+            "path": snap_path.to_string_lossy(),
+            "output": output,
+            "width": w,
+            "height": h,
+            "ageMs": age_ms,
+        }))
     }
 }
 
@@ -1922,7 +2102,13 @@ async fn handle_client(
                 if g != generation {
                     continue; // leftovers from a capture we already replaced
                 }
-                if !st.emit(splitter.push(&chunk)).await {
+                let aus = splitter.push(&chunk);
+                // Keep every AU since the keyframe (a chunk can carry
+                // several; gaps would leave later frames undecodable).
+                for au in &aus {
+                    shared.store_snapshot(session_id, &current, codec, au);
+                }
+                if !st.emit(aus).await {
                     break;
                 }
             }
@@ -2163,6 +2349,7 @@ async fn handle_client(
     }
     shared.release(&current);
     shared.unregister(session_id);
+    shared.drop_snapshot(session_id);
     if audio_held {
         shared.audio_release();
     }
@@ -2244,6 +2431,17 @@ async fn control_reply(line: &str, live: &Live, shared: &Shared) -> Value {
                 "encoder": live.encoder(),
                 "sessions": shared.count(),
             })
+        }
+        "snapshot" => {
+            let want = v
+                .get("output")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            match shared.snapshot_png(&want).await {
+                Ok(j) => j,
+                Err(e) => json!({"ok": false, "error": e}),
+            }
         }
         "spawn" => {
             let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(1920) as u32;

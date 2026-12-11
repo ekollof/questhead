@@ -18,5 +18,7 @@
   "tuning.bitrate": "Mbps",
   "tuning.codec": "Codec",
   "tuning.encoder": "Encoder",
-  "error": "Command failed"
+  "error": "Command failed",
+  "preview.title": "Quest view",
+  "preview.waiting": "Waiting for frame…"
 }

@@ -19,6 +19,13 @@ BarWidget {
   readonly property int clients: status ? Number(status.clients) : 0
   readonly property string screenName: status && status.output ? status.output : ""
 
+  // Headset-view preview: latest streamed frame as a server-decoded PNG
+  property string snapshotPath: ""
+  property int snapshotTick: 0
+  property int snapshotW: 480
+  property int snapshotH: 270
+  property string snapshotOutput: ""
+
   // md-cast_connected / md-cast_off
   readonly property string glyph: running ? "\u{F0119}" : "\u{F078A}"
 
@@ -64,9 +71,22 @@ BarWidget {
     onTriggered: root.refresh()
   }
 
+  // While the popup is up and a panel is connected, keep the preview fresh.
+  Timer {
+    interval: 1500
+    running: root.popupOpen && root.clients > 0
+    repeat: true
+    onTriggered: root.requestSnapshot()
+  }
+
   function refresh() {
     if (statusRun.running) return
     statusRun.start()
+  }
+
+  function requestSnapshot() {
+    if (snapshotRun.running) return
+    snapshotRun.start()
   }
 
   function runAction(action, arg1, arg2) {
@@ -119,6 +139,26 @@ BarWidget {
     }
   }
 
+  Run {
+    id: snapshotRun
+    command: root.helper === "" ? [] : [root.helper, "snapshot"]
+    environment: root.childEnv
+    deadlineMs: 5000
+    onFinished: result => {
+      if (result.state !== "ok") return
+      try {
+        var parsed = JSON.parse(result.stdout)
+        if (parsed && parsed.ok && parsed.path) {
+          root.snapshotPath = String(parsed.path)
+          root.snapshotW = Number(parsed.width) || 480
+          root.snapshotH = Number(parsed.height) || 270
+          root.snapshotOutput = String(parsed.output || "")
+          root.snapshotTick++
+        }
+      } catch (e) { /* keep the last good frame */ }
+    }
+  }
+
   WidgetButton {
     id: button
     anchors.fill: parent
@@ -134,7 +174,7 @@ BarWidget {
         return
       }
       root.popupOpen = !root.popupOpen
-      if (root.popupOpen) root.refresh()
+      if (root.popupOpen) { root.refresh(); root.requestSnapshot() }
     }
   }
 
@@ -192,6 +232,46 @@ BarWidget {
                                      : Util.alpha(Commons.Color.popups.text, 0.55)
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
+      }
+
+      // ---- headset view (latest frame, server-decoded) ----
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.clients > 0
+
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("preview.title") + (root.snapshotOutput !== "" ? " — " + root.snapshotOutput : "")
+          color: Util.alpha(Commons.Color.popups.text, 0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        Rectangle {
+          width: parent.width
+          height: width * (root.snapshotW > 0 ? root.snapshotH / root.snapshotW : 9 / 16)
+          radius: Style.space(4)
+          color: Util.alpha(Commons.Color.popups.text, 0.08)
+          clip: true
+
+          Image {
+            anchors.fill: parent
+            fillMode: Image.PreserveAspectCrop
+            asynchronous: true
+            source: root.snapshotPath !== "" ? "file://" + root.snapshotPath + "?v=" + root.snapshotTick : ""
+          }
+
+          Text {
+            anchors.centerIn: parent
+            visible: root.snapshotPath === ""
+            textFormat: Text.PlainText
+            text: strings.t("preview.waiting")
+            color: Util.alpha(Commons.Color.popups.text, 0.55)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
       }
 
       // ---- server ----

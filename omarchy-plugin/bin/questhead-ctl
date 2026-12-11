@@ -243,6 +243,19 @@ case "${1:-status}" in
     status
     ;;
 
+  snapshot)
+    # What the headset sees: the server decodes the freshest panel
+    # frame to $XDG_RUNTIME_DIR/questhead-snapshot.png and reports
+    # path/dims. Optional $2 = output name to preview.
+    want="${2:-}"
+    if [[ -n "$want" ]]; then
+      [[ "$want" =~ ^(HEADLESS-[0-9]+|DP-[0-9]+|HDMI-A-[0-9]+|eDP-[0-9]+)$ ]] || die "bad output"
+      ctl "{\"cmd\":\"snapshot\",\"output\":\"$want\"}" || die "no server"
+    else
+      ctl '{"cmd":"snapshot"}' || die "no server"
+    fi
+    ;;
+
   logs)
     journalctl --user -u "$UNIT" -n 40 --no-pager 2>/dev/null | tail -40
     ;;
