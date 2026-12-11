@@ -2189,8 +2189,18 @@ async fn spawn_key_watchdog() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Manual runtime instead of #[tokio::main]: dropping the macros
+    // feature keeps syn/quote/proc-macro2 (via tokio-macros) out of the
+    // dependency tree entirely.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(run());
+}
+
+async fn run() {
     // Watchdog mode: no Args, no listeners — just wait for the parent to die.
     {
         let mut it = std::env::args().skip(1);
@@ -2281,16 +2291,32 @@ async fn main() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).ok();
-        let mut hup = signal(SignalKind::hangup()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => log("SIGINT received"),
-            _ = async { if let Some(s) = term.as_mut() { s.recv().await } else { std::future::pending().await } } => {
-                log("SIGTERM received")
+        // No tokio::select! (macros feature): each signal forwards to a
+        // channel, first message wins, rx.recv().await is the shutdown wait.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<&'static str>(1);
+        if let Ok(mut s) = signal(SignalKind::terminate()) {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if s.recv().await.is_some() {
+                    let _ = tx.send("SIGTERM received").await;
+                }
+            });
+        }
+        if let Ok(mut s) = signal(SignalKind::hangup()) {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if s.recv().await.is_some() {
+                    let _ = tx.send("SIGHUP received").await;
+                }
+            });
+        }
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = tx.send("SIGINT received").await;
             }
-            _ = async { if let Some(s) = hup.as_mut() { s.recv().await } else { std::future::pending().await } } => {
-                log("SIGHUP received")
-            }
+        });
+        if let Some(msg) = rx.recv().await {
+            log(msg);
         }
     }
     #[cfg(not(unix))]
