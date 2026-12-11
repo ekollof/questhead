@@ -79,7 +79,17 @@ class QuestHeadImeService : InputMethodService() {
         runCatching {
             window?.window?.setLayout(1200, 440)
         }
-        rootView?.requestLayout()
+        // The hierarchy was first measured at the full-display width the
+        // shell hands IMEs initially; without forcing a re-measure at the
+        // requested size, rows keep the old widths and the right-hand
+        // clusters clip inside the window.
+        rootView?.let { root ->
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(440, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, 1200, 440)
+        }
     }
 
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
