@@ -144,6 +144,37 @@ cmd_serve() {
   "$bin" --port "$PORT" "${extra[@]}" 2>&1 | tee "$log"
 }
 
+cmd_apk() {
+  # Build the shippable Quest APK (spatial client, release + signed)
+  # into dist/questhead-spatial-<version>.apk with a .sha256 alongside.
+  # Users sideload that file (adb / SideQuest); no SDK needed on their side.
+  export ANDROID_HOME="${ANDROID_HOME:-$HOME/.android-sdk}"
+  export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+  export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}"
+  [[ -f "$QH_DIR/client/keystore.properties" ]] || die "no signing keystore — create client/keystore.properties pointing at a release keystore (see docs/SETUP.md)"
+  have gradle || die "need gradle (sudo pacman -S gradle) or build manually in client/"
+  ( cd "$QH_DIR/client" && gradle :spatial:assembleRelease )
+  local apk="$QH_DIR/client/spatial/build/outputs/apk/release/spatial-release.apk"
+  [[ -f "$apk" ]] || die "signed release APK not found at $apk (unsigned build? check keystore.properties)"
+  local ver=""
+  local aapt
+  aapt=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+  if [[ -n "$aapt" ]]; then
+    ver=$("$aapt" dump badging "$apk" 2>/dev/null | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+  fi
+  [[ -n "$ver" ]] || ver=$(git -C "$QH_DIR" describe --tags --always 2>/dev/null | sed 's/^v//')
+  ver=${ver:-0.1.0}
+  mkdir -p "$QH_DIR/dist"
+  local out="$QH_DIR/dist/questhead-spatial-$ver.apk"
+  cp "$apk" "$out"
+  ( cd "$QH_DIR/dist" && sha256sum "$(basename "$out")" > "$(basename "$out").sha256" )
+  echo "built $out ($(du -h "$out" | cut -f1))"
+  echo "sha256: $(cut -d' ' -f1 "$out.sha256")"
+  echo "install on Quest (developer mode on, USB or wireless adb):"
+  echo "  adb install -r $out"
+  echo "  (first switch from a debug build: adb uninstall org.questhead.spatial, then install)"
+}
+
 cmd_discover() {
   timeout 8 avahi-browse -r -t "$SERVICE" 2>/dev/null || avahi-browse -r -t "$SERVICE"
 }
@@ -155,6 +186,7 @@ case "${1:-help}" in
   virtual-on) shift; cmd_virtual_on "$@";;
   virtual-off) shift; cmd_virtual_off "$@";;
   virtual-status) shift; cmd_virtual_status "$@";;
+  apk) shift; cmd_apk "$@";;
   serve) shift; cmd_serve "$@";;
   discover) shift; cmd_discover "$@";;
   logs) shift; cmd_logs "$@";;

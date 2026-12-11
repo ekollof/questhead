@@ -4,6 +4,36 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Release signing: client/keystore.properties (gitignored) points at a
+// keystore kept outside the repo. Without it, release builds stay
+// unsigned and `./questhead apk` refuses to package them.
+def keystorePropsFile = rootProject.file("keystore.properties")
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+// Version from git: versionName = nearest tag (leading "v" stripped),
+// else short describe; versionCode = commit count (monotonic, no tags
+// needed). Tag releases as vX.Y.Z for clean version names.
+def gitDescribe = { String args ->
+    try {
+        def out = new StringBuilder()
+        def proc = (["git", "-C", rootProject.projectDir.parentFile.absolutePath] +
+            args.tokenize()).execute()
+        proc.consumeProcessOutput(out, new StringBuilder())
+        proc.waitFor()
+        proc.exitValue() == 0 ? out.toString().trim() : ""
+    } catch (Exception ignored) {
+        ""
+    }
+}
+def gitTag = gitDescribe("describe --tags --abbrev=0")
+def gitVersionName = gitTag.startsWith("v") ? gitTag.substring(1) : gitTag
+if (!gitVersionName) gitVersionName = gitDescribe("describe --always") ?: "0.1.0"
+def gitCount = gitDescribe("rev-list --count HEAD")
+def gitVersionCode = gitCount ? gitCount.toInteger() : 1
+
 android {
     namespace = "org.questhead.spatial"
     compileSdk = 35
@@ -12,8 +42,27 @@ android {
         applicationId = "org.questhead.spatial"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = gitVersionCode
+        versionName = gitVersionName
+    }
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            release {
+                storeFile file(keystoreProps.getProperty("storeFile"))
+                storePassword keystoreProps.getProperty("storePassword")
+                keyAlias keystoreProps.getProperty("keyAlias")
+                keyPassword keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (keystorePropsFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // No minify yet: enable after an on-device smoke test
+            // (IME service + Compose are reflection-sensitive).
+        }
     }
     buildFeatures {
         compose = true

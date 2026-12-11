@@ -149,3 +149,4 @@ echo
 echo "next:"
 echo "  ./questhead virtual-on --mode 2560x1440@60"
 echo "  ./questhead serve --test     # then: ./questhead serve"
+echo "  ./questhead apk              # headset APK -> dist/ (then: adb install -r dist/*.apk)"

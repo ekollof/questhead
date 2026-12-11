@@ -54,9 +54,11 @@ Omarchy/Hyprland-native version.
 # 4. real desktop (needs portal approval once, remembered after)
 ./questhead serve
 
-# Quest 3: enable developer mode, then
-adb install client/app/build/outputs/apk/debug/app-debug.apk
+# Quest 3: enable developer mode, then sideload the prebuilt APK
+./questhead apk        # builds the signed release APK into dist/
+adb install -r dist/questhead-spatial-*.apk
 # open QuestHead → tap your Omarchy host → new monitor appears
+# (switching from a debug build? adb uninstall org.questhead.spatial first)
 # move windows with Super+Shift+Right (Omarchy) or --workspace 8
 ```
 
@@ -69,6 +71,7 @@ questhead doctor               deps, GPU/VA-API, Hyprland, portal, net
 questhead virtual-on [--mode WxH@Hz] [--pos auto-right|WxH]
 questhead virtual-off [--all]
 questhead virtual-status
+questhead apk                    build signed Quest APK -> dist/
 questhead serve [--test] [--port 7710] [--width 2560 --height 1440]
                 [--fps 60] [--bitrate-mbps 20] [--codec h264|hevc]
                 [--encoder auto|vaapi|x264] [--workspace 8]

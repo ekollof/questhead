@@ -73,7 +73,51 @@ sudo ufw allow 7710/tcp
    Developer mode ON. (One-time; requires a Meta developer account.)
 2. **Connect:** USB-C cable (or Wi-Fi: `adb connect <quest-ip>` after
    enabling Wireless debugging in headset Settings → System → Developer).
-3. **Build + install.** One-time SDK bootstrap (Arch/Omarchy):
+3. **Install the prebuilt APK.** Get `questhead-spatial-<version>.apk`
+   (release asset, or build it: `./questhead apk` puts it in `dist/`),
+   optionally verify `sha256sum -c questhead-spatial-<version>.apk.sha256`,
+   then sideload:
+
+```sh
+adb install -r questhead-spatial-<version>.apk
+```
+
+   (SideQuest drag-and-drop works too.) Updates install over the old
+   build with `-r`. Switching from a self-built *debug* APK needs one
+   uninstall first — different signature:
+   `adb uninstall org.questhead.spatial`.
+
+   Release builds are signed with the project key (SHA-256 fingerprint
+   below). Building needs the Android SDK — see
+   [Building from source](#building-from-source-sdk-bootstrap).
+
+4. **Open QuestHead** (Library → Unknown sources). It browses
+   `_questhead._tcp`; tap your `…-omarchy` host. The virtual display becomes
+   a floating panel. Open a second panel for a second monitor (one TCP
+   connection each; position with `--pos` / `--workspace`).
+
+### Release signing
+
+Signed with a dedicated key kept outside the repo
+(`~/.local/share/questhead/signing/questhead-release.jks`); passwords in
+`client/keystore.properties` (gitignored — never commit). To mint a new
+key:
+
+```sh
+keytool -genkeypair -keystore ~/.local/share/questhead/signing/questhead-release.jks \
+  -alias questhead -keyalg RSA -keysize 4096 -validity 10000 \
+  -dname "CN=questhead, O=questhead, C=DE"
+```
+
+**Back up the keystore and `keystore.properties`.** Losing them means no
+in-place updates ever again — every user must uninstall first.
+SHA-256 fingerprint:
+`D6:2C:79:3D:53:B1:AC:76:D1:7E:27:B2:23:7E:99:EC:35:46:DF:3A:B5:FA:5E:52:BA:0A:A9:C1:66:F1:AC:2A`
+
+### Building from source (SDK bootstrap)
+
+Only needed to build, not to install a prebuilt APK. One-time
+(Arch/Omarchy):
 
 ```sh
 sudo pacman -S --needed jdk17-openjdk gradle
@@ -83,22 +127,11 @@ unzip -q -o cmdtools.zip && mv cmdline-tools latest && rm cmdtools.zip
 export ANDROID_HOME=$HOME/.android-sdk ANDROID_SDK_ROOT=$HOME/.android-sdk
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk   # AGP needs 17, not system default
 yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null
-$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0"
 ```
 
-Then build + sideload:
-
-```sh
-cd client
-export ANDROID_HOME=$HOME/.android-sdk JAVA_HOME=/usr/lib/jvm/java-17-openjdk
-gradle assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-4. **Open QuestHead** (Library → Unknown sources). It browses
-   `_questhead._tcp`; tap your `…-omarchy` host. The virtual display becomes
-   a floating panel. Open a second panel for a second monitor (one TCP
-   connection each; position with `--pos` / `--workspace`).
+Then `./questhead apk` (release, signed → `dist/`) or, for a quick
+debug build, `gradle :spatial:assembleDebug` in `client/`.
 
 ### Controls (v1)
 
