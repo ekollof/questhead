@@ -20,5 +20,6 @@
   "tuning.encoder": "Encoder",
   "error": "Command failed",
   "preview.title": "Quest view",
-  "preview.waiting": "Waiting for frame…"
+  "preview.waiting": "Waiting for frame…",
+  "preview.monitor": "Open monitor window"
 }

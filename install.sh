@@ -26,7 +26,7 @@ for a in "$@"; do
 done
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PACKAGES=(wf-recorder ffmpeg avahi android-tools ydotool python rust)
+PACKAGES=(wf-recorder ffmpeg avahi android-tools ydotool python python-pyside6 rust)
 
 # --- distro guard (Omarchy is Arch-based) ---
 if [[ -f /etc/os-release ]]; then

@@ -259,6 +259,42 @@ case "${1:-status}" in
     fi
     ;;
 
+  monitor)
+    # Spawn the headset-view monitor window (detached, single-instance):
+    # a 16:9 window showing what a panel sees, for OBS capture.
+    # Optional $2 = output (default: freshest panel).
+    want="${2:-}"
+    if [[ -n "$want" ]]; then
+      [[ "$want" =~ ^(HEADLESS-[0-9]+|DP-[0-9]+|HDMI-A-[0-9]+|eDP-[0-9]+)$ ]] || die "bad output"
+    fi
+    plugdir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    viewer="$plugdir/bin/qh-monitor.py"
+    [[ -f "$viewer" ]] || die "monitor viewer missing"
+    pkill -f "qh-monitor[.]py" 2>/dev/null || true
+    if [[ -n "$want" ]]; then
+      nohup python3 "$viewer" --output "$want" >/dev/null 2>&1 &
+    else
+      nohup python3 "$viewer" >/dev/null 2>&1 &
+    fi
+    log "monitor window spawned (output=${want:-auto})"
+    # Float it at a true 16:9 (a fresh window opens tiled otherwise).
+    if command -v hyprctl >/dev/null 2>&1; then
+      addr=""; tries=0
+      for tries in 1 2 3 4 5 6 7 8 9 10; do
+        addr=$(hyprctl clients -j 2>/dev/null | jq -r 'first(.[] | select((.title | startswith("QuestHead Monitor")) and (.floating == false))) | .address // empty' 2>/dev/null || true)
+        [[ -n "$addr" ]] && break
+        sleep 0.2
+      done
+      if [[ -n "$addr" ]]; then
+        # Hyprland 0.57's Lua dispatcher wants window objects, not
+        # classic "togglefloating address:..." syntax (which errors).
+        hyprctl dispatch "hl.dsp.window.float({ action = 'set', window = hl.get_windows({ class = 'questhead-monitor' })[1] })" >/dev/null 2>&1 || true
+        hyprctl dispatch "hl.dsp.window.resize({ exact = true, x = 1280, y = 720, window = hl.get_windows({ class = 'questhead-monitor' })[1] })" >/dev/null 2>&1 || true
+      fi
+    fi
+    status
+    ;;
+
   logs)
     journalctl --user -u "$UNIT" -n 40 --no-pager 2>/dev/null | tail -40
     ;;

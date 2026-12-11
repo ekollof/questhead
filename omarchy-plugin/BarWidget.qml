@@ -296,6 +296,11 @@ BarWidget {
             font.pixelSize: Style.font.caption
           }
         }
+
+        Button {
+          text: strings.t("preview.monitor")
+          onClicked: root.runAction("monitor", root.snapshotFor)
+        }
       }
 
       // ---- server ----

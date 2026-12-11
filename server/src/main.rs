@@ -373,6 +373,9 @@ struct SessionFrame {
     codec: Codec,
     seq: Vec<Vec<u8>>,
     at: Instant,
+    /// Last pointer/key input from this session: the closest proxy
+    /// for "the panel the user is looking at right now".
+    last_input: Option<Instant>,
 }
 
 impl Shared {
@@ -844,6 +847,7 @@ impl Shared {
             codec,
             seq: Vec::new(),
             at: Instant::now(),
+            last_input: None,
         });
         e.output = output.to_string();
         e.codec = codec;
@@ -867,6 +871,13 @@ impl Shared {
         self.snapshots.lock().unwrap().remove(&id);
     }
 
+    /// Mark a session as the one being interacted with (input received).
+    fn note_input(&self, id: u64) {
+        if let Some(e) = self.snapshots.lock().unwrap().get_mut(&id) {
+            e.last_input = Some(Instant::now());
+        }
+    }
+
     /// Decode the freshest session frame to a small PNG for the bar
     /// widget's headset-view preview. `want` filters by output name
     /// ("" = freshest overall). Writes atomically to
@@ -877,7 +888,10 @@ impl Shared {
             let s = map
                 .values()
                 .filter(|s| want.is_empty() || s.output == want)
-                .max_by_key(|s| s.at)
+                // Default = the panel being interacted with (latest
+                // input), not merely the freshest frame: every panel
+                // streams continuously, only one has the user's ray.
+                .max_by_key(|s| (s.last_input, s.at))
                 .ok_or_else(|| "no panel streaming".to_string())?;
             if s.seq.is_empty() {
                 return Err("no keyframe yet".to_string());
@@ -1718,6 +1732,8 @@ async fn input_loop(
     geom: Arc<std::sync::Mutex<Option<Geometry>>>,
     closed: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::Sender<Ev>,
+    shared: Arc<Shared>,
+    session_id: u64,
 ) {
     let have_ydotool = have("ydotool");
     let mut cal: Option<Cal> = None;
@@ -1741,6 +1757,10 @@ async fn input_loop(
             closed.store(true, Ordering::SeqCst);
             return;
         };
+        if t == T_INPUT {
+            // "The user is looking at this panel" — snapshot default.
+            shared.note_input(session_id);
+        }
         // ---- output management ----
         match t {
             T_LIST_OUTPUTS => {
@@ -2043,7 +2063,7 @@ async fn handle_client(
 
     let geom_shared = Arc::new(std::sync::Mutex::new(geom));
     let closed = Arc::new(AtomicBool::new(false));
-    tokio::spawn(input_loop(rd, geom_shared.clone(), closed.clone(), tx.clone()));
+    tokio::spawn(input_loop(rd, geom_shared.clone(), closed.clone(), tx.clone(), shared.clone(), session_id));
 
     // Per-session audio (default sink monitor -> PCM frames on the Ev
     // channel). Held for the whole session; kill_on_drop ends ffmpeg
