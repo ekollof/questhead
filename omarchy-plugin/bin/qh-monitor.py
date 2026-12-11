@@ -78,22 +78,22 @@ class Pipeline(threading.Thread):
         self.procs: list[subprocess.Popen] = []
 
     def _vf(self, disp_w: int, disp_h: int) -> tuple[str, int, int]:
-        in_w = disp_w // 2 if self.eye in ("left", "right") else disp_w
         out_w = self.width
-        out_h = max(2, round(out_w * disp_h / in_w / 2) * 2)
-        scale = f"scale={out_w}:{out_h}"
-        # The eye buffer is pre-distortion (pincushion): without
-        # correction it looks bowed-in on a flat monitor. k1=-0.5
-        # (tuned on Quest 3 screencaps) makes panel edges straight
-        # again — what the lens does optically, done in pixels.
-        correct = "" if self.raw else "lenscorrection=cx=0.5:cy=0.5:k1=-0.5:k2=0,"
-        if self.eye == "left":
-            vf = f"crop=iw/2:ih:0:0,{correct}{scale}"
-        elif self.eye == "right":
-            vf = f"crop=iw/2:ih:iw/2:0,{correct}{scale}"
-        else:
-            vf = scale
-        return vf, out_w, out_h
+        if self.eye in ("left", "right"):
+            # Single eye: undistort (raw eye buffer is pincushion;
+            # k1=-0.55/k2=0.05 tuned on Quest 3 screencaps), then
+            # center-crop to true 16:9 — fills the window exactly
+            # and keeps only the region where correction is accurate.
+            out_h = max(2, round(out_w * 9 / 16 / 2) * 2)
+            correct = "" if self.raw else "lenscorrection=cx=0.5:cy=0.5:k1=-0.55:k2=0.05,"
+            crop = "crop=iw/2:ih:0:0" if self.eye == "left" else "crop=iw/2:ih:iw/2:0"
+            fit = (
+                "crop='if(gt(iw/ih,16/9),ih*16/9,iw)':'if(gt(iw/ih,16/9),ih,iw*9/16)',"
+                f"scale={out_w}:{out_h}"
+            )
+            return f"{crop},{correct}{fit}", out_w, out_h
+        out_h = max(2, round(out_w * disp_h / disp_w / 2) * 2)
+        return f"scale={out_w}:{out_h}", out_w, out_h
 
     def run(self):
         while not self.stop_flag.is_set():
@@ -209,11 +209,11 @@ def main():
     ap.add_argument("--serial", default="", help="adb serial (default: auto-detect)")
     ap.add_argument("--eye", choices=["left", "right", "both"], default="left")
     ap.add_argument("--width", type=int, default=0,
-                    help="output width px (default: 960 single eye, 1280 both)")
+                    help="output width px (default: 1280; single eye is then 1280x720)")
     ap.add_argument("--raw", action="store_true",
                     help="skip lens distortion correction (single-eye modes)")
     args = ap.parse_args()
-    width = args.width or (1280 if args.eye == "both" else 960)
+    width = args.width or 1280
     app = QApplication(sys.argv)
     win = Monitor(args.serial, args.eye, width, args.raw)
     win.show()
