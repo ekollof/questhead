@@ -28,8 +28,9 @@ Every message: `<u8 type><u32 LE length><payload>`.
 | Type | Dir | Payload | Meaning |
 |---|---|---|---|
 | `0x10` | C→S | JSON `hello` | `{proto:1,width,height,codecs:["hevc","h264"],panel:"Quest 3"}` |
-| `0x01` | S→C | JSON `config` | `{codec:"h264"\|"hevc",width,height,fps,bitrate}` |
+| `0x01` | S→C | JSON `config` | `{codec:"h264"\|"hevc",width,height,fps,bitrate,audioCodec,audioRate,audioChannels}` |
 | `0x02` | S→C | `<u64 LE pts_us><u8 flags><Annex-B frame>` | video; `flags&1` = keyframe |
+| `0x30` | S→C | raw s16le PCM | audio; 10ms per message at the config rate/channels |
 | `0x11` | C→S | JSON `input` | pointer/keys/scroll/text (below) |
 | `0x18` | C→S | UTF-8 string | client refuses codec → server steps down |
 | `0x04` | S→C | UTF-8 string | fatal error, server closes after |
@@ -59,6 +60,14 @@ Every message: `<u8 type><u32 LE length><payload>`.
   accumulates (`SIOCOUTQ`). Dropping individual P-frames instead leaves the
   decoder referencing frames that were never sent (green blocks).
 - `pts_us`: capture timestamp, microseconds, monotonic.
+- Audio (`0x30`): the server captures the host's default sink monitor
+  (PipeWire/Pulse) and forwards raw PCM — currently `pcm_s16le` at
+  48000 Hz stereo, one 10ms frame per message, capture-paced, no
+  timestamps (play on arrival behind a small jitter buffer; drop old
+  frames when behind, never accumulate). `audioCodec:""` in config
+  means audio is disabled (`--no-audio` / `QH_AUDIO=0`). A future
+  Opus/AAC codec reuses the same message with a different
+  `audioCodec` value.
 
 ## Input (0x11 JSON, one object per message)
 

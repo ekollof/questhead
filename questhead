@@ -165,6 +165,9 @@ cmd_apk() {
   [[ -n "$ver" ]] || ver=$(git -C "$QH_DIR" describe --tags --always 2>/dev/null | sed 's/^v//')
   ver=${ver:-0.1.0}
   mkdir -p "$QH_DIR/dist"
+  # One APK in dist/ at a time: a stale second file turns
+  # `adb install dist/*.apk` into a (failing) split install.
+  rm -f "$QH_DIR/dist"/questhead-spatial-*.apk "$QH_DIR/dist"/questhead-spatial-*.sha256
   local out="$QH_DIR/dist/questhead-spatial-$ver.apk"
   cp "$apk" "$out"
   ( cd "$QH_DIR/dist" && sha256sum "$(basename "$out")" > "$(basename "$out").sha256" )

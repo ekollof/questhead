@@ -18,6 +18,7 @@ object Proto {
     const val T_REMOVE_OUTPUT = 0x24
     const val T_RESIZE_OUTPUT = 0x25
     const val T_CLOSE_OUTPUT = 0x26
+    const val T_AUDIO = 0x30
 
     fun frame(type: Int, payload: ByteArray): ByteArray {
         val n = payload.size
@@ -72,6 +73,9 @@ object Proto {
         val height: Int,
         val fps: Int,
         val bitrate: Int,
+        val audioCodec: String = "",
+        val audioRate: Int = 48000,
+        val audioChannels: Int = 2,
     )
 
     fun parseStreamInfo(json: JSONObject) = StreamInfo(
@@ -80,6 +84,9 @@ object Proto {
         height = json.optInt("height", 0),
         fps = json.optInt("fps", 0),
         bitrate = json.optInt("bitrate", 0),
+        audioCodec = json.optString("audioCodec", ""),
+        audioRate = json.optInt("audioRate", 48000),
+        audioChannels = json.optInt("audioChannels", 2),
     )
 
     fun parseOutputs(json: String): Pair<List<Output>, String> {

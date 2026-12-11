@@ -61,7 +61,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 class ScreenActivity : ComponentActivity() {
 
     private var output = ""
-    private var screenPanel: ScreenPanel? = null
+    internal var screenPanel: ScreenPanel? = null
     private var lastStickScroll = 0L
 
     fun attachPanel(panel: ScreenPanel?) {

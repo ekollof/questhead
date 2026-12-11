@@ -35,7 +35,7 @@ class ScreenPanel(
     context: Context,
     private val host: String,
     private val port: Int,
-    private val output: String,
+    val output: String,
 ) : FrameLayout(context) {
 
     companion object {
@@ -91,6 +91,9 @@ class ScreenPanel(
 
     /** Bounded frame queue between socket reader and decoder thread. */
     private val frameQueue = LinkedBlockingQueue<ByteArray>(16)
+
+    /** Host audio (T_AUDIO PCM) -> AudioTrack; lifecycle tied to the session. */
+    private val audio = AudioSink(output)
     private var needKey = true
     private var droppedFrames = 0L
     private var decodedFrames = 0L
@@ -133,6 +136,9 @@ class ScreenPanel(
         thread(name = "qh-panel-$output") { session() }
         thread(name = "qh-decode-$output") { decodeLoop() }
     }
+
+    /** Host audio follows the active panel (see ScreenRegistry); inactive panels stay silent. */
+    fun setAudioActive(active: Boolean) = audio.setEnabled(active)
 
     // ---- Compose input bridge --------------------------------------------
 
@@ -215,6 +221,7 @@ class ScreenPanel(
         }
         running = false
         outbox.clear()
+        audio.stop()
         try {
             socket?.close()
         } catch (_: Exception) {
@@ -260,7 +267,11 @@ class ScreenPanel(
                             videoW = cfg.optInt("width", videoW)
                             videoH = cfg.optInt("height", videoH)
                             Log.i(TAG, "$output config $cfg")
-                            onStreamInfo?.invoke(Proto.parseStreamInfo(cfg))
+                            val info = Proto.parseStreamInfo(cfg)
+                            onStreamInfo?.invoke(info)
+                            if (info.audioCodec == "pcm_s16le") {
+                                audio.configure(info.audioRate, info.audioChannels)
+                            }
                             post { startDecoderIfReady() }
                         }
 
@@ -274,6 +285,10 @@ class ScreenPanel(
                                     droppedFrames++
                                 }
                             }
+                        }
+
+                        Proto.T_AUDIO -> {
+                            audio.offer(msg.second)
                         }
 
                         Proto.T_ERROR -> {
@@ -299,6 +314,7 @@ class ScreenPanel(
                 if (running) Log.w(TAG, "$output session ended: ${e.message}")
             } finally {
                 releaseDecoder()
+                audio.stop()
                 frameQueue.clear()
                 outbox.clear()
                 try {

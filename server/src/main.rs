@@ -42,6 +42,8 @@ const T_REMOVE_OUTPUT: u8 = 0x24;
 const T_RESIZE_OUTPUT: u8 = 0x25;
 /// Server -> client: your output is being removed; close your window.
 const T_CLOSE_OUTPUT: u8 = 0x26;
+/// Server -> client: one audio frame (raw s16le PCM, see AUDIO_* below).
+const T_AUDIO: u8 = 0x30;
 
 const MAX_MSG: u32 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -92,6 +94,7 @@ struct Args {
     encoder: String,
     output: String,
     test: bool,
+    audio: bool,
 }
 
 fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -123,6 +126,7 @@ impl Args {
             encoder: env_str("QH_ENCODER", "auto"),
             output: env_str("QH_OUTPUT", ""),
             test: false,
+            audio: env_or("QH_AUDIO", true),
         };
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
@@ -141,11 +145,13 @@ impl Args {
                 "--encoder" => a.encoder = val("--encoder")?,
                 "--output" => a.output = val("--output")?,
                 "--test" => a.test = true,
+                "--no-audio" => a.audio = false,
                 "--help" | "-h" => {
                     println!(
                         "questhead-server [--port 7710] [--width W] [--height H] [--fps N]\n\
                          \x20 [--bitrate-mbps N] [--codec auto|h264|hevc]\n\
-                         \x20 [--encoder auto|vaapi|x264] [--output HEADLESS-N] [--test]"
+                         \x20 [--encoder auto|vaapi|x264] [--output HEADLESS-N] [--test]\n\
+                         \x20 [--no-audio]"
                     );
                     std::process::exit(0);
                 }
@@ -573,6 +579,8 @@ async fn remove_output(name: &str) -> bool {
 /// session right after a successful screen switch.
 enum Ev {
     Chunk(u64, Vec<u8>),
+    /// One 10ms PCM frame (AUDIO_FRAME_BYTES), already capture-paced.
+    Audio(Vec<u8>),
     Cmd(Cmd),
     Eof(u64),
 }
@@ -696,6 +704,113 @@ fn build_capture(
         );
     }
     cmd
+}
+
+/// Audio we forward: raw PCM s16le, stereo. No codec conversion —
+/// 1.5 Mbps on the same trusted LAN that already carries 20 Mbps of
+/// video, and zero encode/decode latency or pairing bugs. The config
+/// message advertises the codec name so Opus can replace this later
+/// without a protocol break.
+const AUDIO_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u32 = 2;
+/// 10ms of stereo s16le per T_AUDIO message.
+const AUDIO_FRAME_BYTES: usize = (AUDIO_RATE as usize / 100) * AUDIO_CHANNELS as usize * 2;
+
+/// Pulse source to capture: the default sink's monitor, via pactl
+/// (QH_AUDIO_SOURCE overrides with an explicit source name).
+fn audio_source() -> String {
+    if let Ok(s) = std::env::var("QH_AUDIO_SOURCE") {
+        let s = s.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("pactl")
+        .args(["get-default-sink"])
+        .output()
+    {
+        let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !sink.is_empty() {
+            return format!("{sink}.monitor");
+        }
+    }
+    "@DEFAULT_MONITOR@".to_string()
+}
+
+/// Start per-session audio capture (ffmpeg pulse -> raw PCM on stdout)
+/// and frame it into the session channel. The child is kill_on_drop:
+/// it lives exactly as long as this session's handle. Returns None if
+/// ffmpeg/pulse is unavailable — video streaming continues regardless.
+fn spawn_audio(tx: tokio::sync::mpsc::Sender<Ev>) -> Option<Child> {
+    let src = audio_source();
+    let mut c = Command::new("ffmpeg");
+    c.args([
+        "-hide_banner", "-loglevel", "error",
+        "-f", "pulse", "-i", &src,
+        "-vn", "-ac", &AUDIO_CHANNELS.to_string(), "-ar", &AUDIO_RATE.to_string(),
+        "-c:a", "pcm_s16le", "-f", "s16le", "-",
+    ]);
+    c.stdin(Stdio::null());
+    c.stdout(Stdio::piped());
+    c.stderr(Stdio::piped());
+    c.kill_on_drop(true);
+    let mut child = c.spawn().ok()?;
+    if let Some(mut err) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => log(format!(
+                        "audio ffmpeg: {}",
+                        String::from_utf8_lossy(&buf[..n]).trim()
+                    )),
+                }
+            }
+        });
+    }
+    let mut rd = child.stdout.take()?;
+    tokio::spawn(async move {
+        let mut acc: Vec<u8> = Vec::with_capacity(AUDIO_FRAME_BYTES * 2);
+        let mut buf = [0u8; 4096];
+        let mut dropped: u64 = 0;
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    acc.extend_from_slice(&buf[..n]);
+                    while acc.len() >= AUDIO_FRAME_BYTES {
+                        let frame: Vec<u8> = acc.drain(..AUDIO_FRAME_BYTES).collect();
+                        // The Ev channel is shared with bursty video
+                        // chunks: on Full, retry briefly (the reader
+                        // is async, so this just paces capture) and
+                        // only drop if the client is truly stalled.
+                        let mut tries = 0;
+                        loop {
+                            match tx.try_send(Ev::Audio(frame.clone())) {
+                                Ok(()) => break,
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                                Err(_) => {
+                                    tries += 1;
+                                    if tries >= 25 {
+                                        dropped += 1;
+                                        if dropped % 100 == 1 {
+                                            log("audio: session busy, dropping frames");
+                                        }
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        log("audio capture ended");
+    });
+    log(format!("audio capture from {src} ({AUDIO_RATE}Hz stereo pcm)"));
+    Some(child)
 }
 
 async fn spawn_capture(
@@ -1616,6 +1731,9 @@ async fn handle_client(
             "height": h,
             "fps": fps,
             "bitrate": bitrate,
+            "audioCodec": if args.audio { "pcm_s16le" } else { "" },
+            "audioRate": AUDIO_RATE,
+            "audioChannels": AUDIO_CHANNELS,
         })
         .to_string()
     };
@@ -1660,6 +1778,15 @@ async fn handle_client(
     let closed = Arc::new(AtomicBool::new(false));
     tokio::spawn(input_loop(rd, geom_shared.clone(), closed.clone(), tx.clone()));
 
+    // Per-session audio (default sink monitor -> PCM frames on the Ev
+    // channel). Held for the whole session; kill_on_drop ends ffmpeg
+    // when this session function returns.
+    let _audio_child = if args.audio {
+        spawn_audio(tx.clone())
+    } else {
+        None
+    };
+
     // Tell the client what it can switch to, straight away.
     let outs = read_monitors().await;
     let _ = send_msg(
@@ -1703,6 +1830,12 @@ async fn handle_client(
                     continue; // leftovers from a capture we already replaced
                 }
                 if !st.emit(splitter.push(&chunk)).await {
+                    break;
+                }
+            }
+            Some(Ev::Audio(frame)) => {
+                if send_msg(st.wr, T_AUDIO, &frame).await.is_err() {
+                    log("audio send failed, client gone");
                     break;
                 }
             }

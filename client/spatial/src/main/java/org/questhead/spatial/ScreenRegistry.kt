@@ -13,10 +13,19 @@ object ScreenRegistry {
     private val windows = mutableMapOf<String, ScreenActivity>()
 
     /**
-     * Panel of the screen window the ray last touched. The IME is global:
-     * it types into this window, whichever screen that is.
+     * Panel of the screen window the ray last touched. Global resources
+     * follow it: the IME types into this window, and host audio plays
+     * only here (two audible panels would double every sound).
      */
     var activePanel: ScreenPanel? = null
+        set(value) {
+            val prev = field
+            field = value
+            if (prev !== value) {
+                prev?.setAudioActive(false)
+                value?.setAudioActive(true)
+            }
+        }
 
     fun add(name: String) {
         if (!open.contains(name)) open.add(name)
@@ -30,6 +39,12 @@ object ScreenRegistry {
     fun remove(name: String) {
         open.remove(name)
         windows.remove(name)
+        val active = activePanel
+        if (active != null && active.output == name) {
+            // Active panel went away: hand keyboard+audio to another
+            // open panel (if any) instead of leaving them stranded.
+            activePanel = windows.values.firstOrNull()?.screenPanel
+        }
     }
 
     /** Finish the window streaming this screen, if one is open. */
