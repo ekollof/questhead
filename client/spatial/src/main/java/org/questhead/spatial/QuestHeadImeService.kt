@@ -46,7 +46,7 @@ class QuestHeadImeService : InputMethodService() {
     private var layoutIdx = 0
     private val latched = mutableSetOf<Int>()
 
-    private var rootView: LinearLayout? = null
+    private var rootView: View? = null
     private var targetLabel: TextView? = null
     private var capsLabel: TextView? = null
     private val glyphButtons = mutableListOf<Pair<Button, KbChar>>()
