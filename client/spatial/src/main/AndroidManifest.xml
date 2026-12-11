@@ -45,6 +45,23 @@
                 android:minHeight="360dp" />
         </activity>
 
+        <!-- Detached keyboard panel, used when the Horizon system keyboard
+             is the selected IME (it keeps forcing itself back as default
+             for panel apps; our IME is used whenever it is selected). -->
+        <activity
+            android:name=".KeyboardActivity"
+            android:exported="false"
+            android:resizeableActivity="true"
+            android:documentLaunchMode="always"
+            android:taskAffinity=""
+            android:configChanges="keyboard|keyboardHidden|screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density">
+            <layout
+                android:defaultWidth="1400dp"
+                android:defaultHeight="540dp"
+                android:minWidth="900dp"
+                android:minHeight="420dp" />
+        </activity>
+
         <!-- QuestHead system keyboard: dual-mode IME. In our own sink editor
              it drives the active screen window directly; elsewhere it is a
              normal keyboard. Enable via Settings > Virtual keyboard, or

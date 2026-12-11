@@ -69,6 +69,33 @@ class ScreenActivity : ComponentActivity() {
         if (panel != null) ScreenRegistry.activePanel = panel
     }
 
+    /** Open the detached floating keyboard panel next to this screen window. */
+    fun openKeyboard(output: String) {
+        screenPanel?.let { ScreenRegistry.activePanel = it }
+        if (ScreenRegistry.keyboardOpen()) {
+            ScreenRegistry.bringKeyboardFront()
+            return
+        }
+        val i = android.content.Intent(this, KeyboardActivity::class.java).apply {
+            putExtra("output", output)
+            addFlags(
+                android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    or android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                    or android.content.Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
+            )
+        }
+        val density = resources.displayMetrics.density
+        val opts = android.app.ActivityOptions.makeBasic()
+            .setLaunchBounds(
+                android.graphics.Rect(
+                    0, 0,
+                    (1400f * density).toInt(),
+                    (540f * density).toInt(),
+                )
+            )
+        startActivity(i, opts.toBundle())
+    }
+
     /** Take shell focus when the ray enters, so the stick scrolls this panel. */
     fun focusSelf() {
         // The global keyboard follows the ray: last touched window wins.
@@ -138,6 +165,7 @@ class ScreenActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        ScreenRegistry.closeKeyboard()
         ScreenRegistry.remove(output)
         super.onDestroy()
     }
@@ -280,8 +308,26 @@ private fun ScreenContent(host: String, port: Int, output: String) {
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            KeyChip("⌨") { keyboardSink.show() }
-            KeyChip("⌨✕") { keyboardSink.hide() }
+            KeyChip("⌨") {
+                // Our IME when it is the selected default (auto-angled by
+                // the OS); otherwise the detached panel, since Horizon
+                // keeps forcing its own keyboard back as default for
+                // panel apps and app code cannot re-select an IME
+                // (setInputMethod is privileged-only and denied).
+                val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                    as android.view.inputmethod.InputMethodManager
+                if (imm.currentInputMethodInfo?.id ==
+                    "org.questhead.spatial/.QuestHeadImeService"
+                ) {
+                    keyboardSink.show()
+                } else {
+                    (context as? ScreenActivity)?.openKeyboard(output)
+                }
+            }
+            KeyChip("⌨✕") {
+                keyboardSink.hide()
+                ScreenRegistry.closeKeyboard()
+            }
             KeyChip("▲") { panel.value?.pointerScrollPage(120f) }
             KeyChip("▼") { panel.value?.pointerScrollPage(-120f) }
             KeyChip("Esc") { tapKey(1) }
