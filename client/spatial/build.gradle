@@ -21,8 +21,9 @@ def gitDescribe = { String args ->
         def out = new StringBuilder()
         def proc = (["git", "-C", rootProject.projectDir.parentFile.absolutePath] +
             args.tokenize()).execute()
-        proc.consumeProcessOutput(out, new StringBuilder())
-        proc.waitFor()
+        // waitForProcessOutput: blocks until exit AND stdout drained
+        // (plain waitFor races the output thread -> empty version).
+        proc.waitForProcessOutput(out, new StringBuilder())
         proc.exitValue() == 0 ? out.toString().trim() : ""
     } catch (Exception ignored) {
         ""
@@ -60,8 +61,11 @@ android {
             if (keystorePropsFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            // No minify yet: enable after an on-device smoke test
-            // (IME service + Compose are reflection-sensitive).
+            // Minify on: smoke-tested on-device 2026-12-11 (launch +
+            // IME summon). Manifest-referenced classes (activities,
+            // QuestHeadImeService) are kept by AGP's default rules.
+            minifyEnabled = true
+            shrinkResources = true
         }
     }
     buildFeatures {
