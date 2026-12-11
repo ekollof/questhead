@@ -81,17 +81,25 @@ class Pipeline(threading.Thread):
         out_w = self.width
         if self.eye in ("left", "right"):
             # Single eye: undistort (raw eye buffer is pincushion;
-            # k1=-0.55/k2=0.05 tuned on Quest 3 screencaps), then
-            # center-crop to true 16:9 — fills the window exactly
-            # and keeps only the region where correction is accurate.
+            # k1=-0.55/k2=0.05 tuned on Quest 3 screencaps), de-rotate
+            # the buffer's built-in lens rotation (per-eye mounting:
+            # left +25deg / right -21deg in ffmpeg rotate terms,
+            # measured so panel edges read level), then center-crop
+            # to true 16:9 — fills the window exactly and keeps only
+            # the region where correction is accurate.
             out_h = max(2, round(out_w * 9 / 16 / 2) * 2)
-            correct = "" if self.raw else "lenscorrection=cx=0.5:cy=0.5:k1=-0.55:k2=0.05,"
+            if self.raw:
+                unwarp = ""
+            elif self.eye == "left":
+                unwarp = "lenscorrection=cx=0.5:cy=0.5:k1=-0.55:k2=0.05,rotate=25*PI/180:ow=iw:oh=ih,"
+            else:
+                unwarp = "lenscorrection=cx=0.5:cy=0.5:k1=-0.55:k2=0.05,rotate=-21*PI/180:ow=iw:oh=ih,"
             crop = "crop=iw/2:ih:0:0" if self.eye == "left" else "crop=iw/2:ih:iw/2:0"
             fit = (
                 "crop='if(gt(iw/ih,16/9),ih*16/9,iw)':'if(gt(iw/ih,16/9),ih,iw*9/16)',"
                 f"scale={out_w}:{out_h}"
             )
-            return f"{crop},{correct}{fit}", out_w, out_h
+            return f"{crop},{unwarp}{fit}", out_w, out_h
         out_h = max(2, round(out_w * disp_h / disp_w / 2) * 2)
         return f"scale={out_w}:{out_h}", out_w, out_h
 
