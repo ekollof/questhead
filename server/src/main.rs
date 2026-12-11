@@ -373,9 +373,16 @@ struct SessionFrame {
     codec: Codec,
     seq: Vec<Vec<u8>>,
     at: Instant,
-    /// Last pointer/key input from this session: the closest proxy
-    /// for "the panel the user is looking at right now".
+    /// Last pointer/key input from this session: fallback proxy for
+    /// "the panel the user is looking at right now".
     last_input: Option<Instant>,
+    /// Client-reported active panel (explicit "viewing" heartbeat):
+    /// wins over last_input for snapshot/monitor default selection.
+    viewing: bool,
+    /// Panel surface size as reported by the client, for letterboxing
+    /// snapshots to the exact headset framing (0 = default 16:9).
+    view_w: u32,
+    view_h: u32,
 }
 
 impl Shared {
@@ -848,6 +855,9 @@ impl Shared {
             seq: Vec::new(),
             at: Instant::now(),
             last_input: None,
+            viewing: false,
+            view_w: 0,
+            view_h: 0,
         });
         e.output = output.to_string();
         e.codec = codec;
@@ -878,20 +888,36 @@ impl Shared {
         }
     }
 
+    /// Mark a session as the panel the user is looking at (client's
+    /// active panel), recording its surface size for framing.
+    fn set_viewing(&self, id: u64, vw: u32, vh: u32) {
+        let mut map = self.snapshots.lock().unwrap();
+        for e in map.values_mut() {
+            e.viewing = false;
+        }
+        if let Some(e) = map.get_mut(&id) {
+            e.viewing = true;
+            if vw > 0 && vh > 0 {
+                e.view_w = vw;
+                e.view_h = vh;
+            }
+        }
+    }
+
     /// Decode the freshest session frame to a small PNG for the bar
     /// widget's headset-view preview. `want` filters by output name
     /// ("" = freshest overall). Writes atomically to
     /// $XDG_RUNTIME_DIR/questhead-snapshot.png and reports its path.
     async fn snapshot_png(&self, want: &str) -> Result<Value, String> {
-        let (codec, bytes, first_au, frame_count, output, age_ms) = {
+        let (codec, bytes, first_au, frame_count, output, view_w, view_h, age_ms) = {
             let map = self.snapshots.lock().unwrap();
             let s = map
                 .values()
                 .filter(|s| want.is_empty() || s.output == want)
-                // Default = the panel being interacted with (latest
-                // input), not merely the freshest frame: every panel
-                // streams continuously, only one has the user's ray.
-                .max_by_key(|s| (s.last_input, s.at))
+                // Default = the panel the user is looking at: explicit
+                // client "viewing" report first, then latest input,
+                // then freshest frame (every panel streams all the time).
+                .max_by_key(|s| (s.viewing, s.last_input, s.at))
                 .ok_or_else(|| "no panel streaming".to_string())?;
             if s.seq.is_empty() {
                 return Err("no keyframe yet".to_string());
@@ -907,6 +933,8 @@ impl Shared {
                 s.seq[0].clone(),
                 s.seq.len(),
                 s.output.clone(),
+                s.view_w,
+                s.view_h,
                 s.at.elapsed().as_millis() as u64,
             )
         };
@@ -923,7 +951,19 @@ impl Shared {
         std::fs::write(&tmp_in, &bytes).map_err(|e| format!("snapshot write: {e}"))?;
         // Decode the whole since-keyframe sequence, keep only its
         // last frame (a lone P-frame has no references to decode from).
-        let vf = format!("select='eq(n\\,{})',scale=480:-2", frame_count - 1);
+        // Frame it exactly like the headset panel: content scaled to
+        // fit the panel aspect, letterboxed on black (default 16:9
+        // until the client reports its surface size).
+        let (canvas_w, canvas_h) = if view_w > 0 && view_h > 0 {
+            let h = ((480.0 * view_h as f64 / view_w as f64) / 2.0).round() * 2.0;
+            (480u32, (h as u32).max(2))
+        } else {
+            (480u32, 270u32)
+        };
+        let fit = format!(
+            "scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=decrease,pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2"
+        );
+        let vf = format!("select='eq(n\\,{})',{fit}", frame_count - 1);
         let run = Command::new("ffmpeg")
             .args([
                 "-y", "-loglevel", "error", "-f", codec.as_str(),
@@ -969,7 +1009,7 @@ impl Shared {
                     .args([
                         "-y", "-loglevel", "error", "-f", codec.as_str(),
                         "-i", &tmp_in.to_string_lossy(),
-                        "-frames:v", "1", "-vf", "scale=480:-2",
+                        "-frames:v", "1", "-vf", &fit,
                         &tmp_out.to_string_lossy(),
                     ])
                     .stdin(Stdio::null())
@@ -1828,6 +1868,11 @@ async fn input_loop(
                 let kind = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
                 if n <= 5 || n % 25 == 0 || kind != "move" {
                     log(format!("input #{n}: {v}"));
+                }
+                if kind == "viewing" {
+                    let vw = v.get("vw").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    let vh = v.get("vh").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    shared.set_viewing(session_id, vw, vh);
                 }
                 let g = *geom.lock().unwrap();
                 // Remember keys this session holds down, so they can be

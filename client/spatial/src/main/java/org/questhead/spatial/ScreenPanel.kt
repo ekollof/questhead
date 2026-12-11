@@ -119,7 +119,10 @@ class ScreenPanel(
                 startDecoderIfReady()
             }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {}
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                // Panel resized: keep the server's framing current.
+                if (ScreenRegistry.activePanel === this@ScreenPanel) reportViewing()
+            }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 releaseDecoder()
@@ -139,8 +142,24 @@ class ScreenPanel(
         thread(name = "qh-decode-$output") { decodeLoop() }
     }
 
-    /** Host audio follows the active panel (see ScreenRegistry); inactive panels stay silent. */
-    fun setAudioActive(active: Boolean) = audio.setEnabled(active)
+    /** Host audio + viewer follow-gating: this panel is now the active
+     *  one (or stopped being it). Activation also tells the server we
+     *  are the panel being viewed, so its monitor window mirrors us. */
+    fun setAudioActive(active: Boolean) {
+        audio.setEnabled(active)
+        if (active) reportViewing()
+    }
+
+    /** Tell the server this panel is the one being looked at, with its
+     *  surface size for exact headset framing of snapshots. */
+    fun reportViewing() {
+        send(
+            Proto.T_INPUT,
+            JSONObject().put("t", "viewing")
+                .put("vw", surface.width)
+                .put("vh", surface.height),
+        )
+    }
 
     // ---- Compose input bridge --------------------------------------------
 
