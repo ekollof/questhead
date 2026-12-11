@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsSwitchingToNextInputMethod="true">
+    <subtype
+        android:label="@string/ime_subtype_en_us"
+        android:imeSubtypeLocale="en_US"
+        android:imeSubtypeMode="keyboard" />
+    <subtype
+        android:label="@string/ime_subtype_en_gb"
+        android:imeSubtypeLocale="en_GB"
+        android:imeSubtypeMode="keyboard" />
+    <subtype
+        android:label="@string/ime_subtype_de"
+        android:imeSubtypeLocale="de_DE"
+        android:imeSubtypeMode="keyboard" />
+    <subtype
+        android:label="@string/ime_subtype_fr"
+        android:imeSubtypeLocale="fr_FR"
+        android:imeSubtypeMode="keyboard" />
+</input-method>

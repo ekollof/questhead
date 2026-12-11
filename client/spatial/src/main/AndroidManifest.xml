@@ -29,7 +29,8 @@
 
         <!-- One top-level Home panel per mirrored screen: its own window, own
              input channel, and the system's grab bar for moving it. The ⌨
-             chip opens the detached keyboard panel (KeyboardActivity). -->
+             chip focuses a hidden EditText sink, summoning the active IME
+             (ours, when selected, auto-places angled in front of the user). -->
         <activity
             android:name=".ScreenActivity"
             android:exported="false"
@@ -44,21 +45,21 @@
                 android:minHeight="360dp" />
         </activity>
 
-        <!-- Floating keyboard: its own detached panel so it can be dragged
-             underneath the screen window and tilted with the panel edge
-             handles to type in the air. -->
-        <activity
-            android:name=".KeyboardActivity"
-            android:exported="false"
-            android:resizeableActivity="true"
-            android:documentLaunchMode="always"
-            android:taskAffinity=""
-            android:configChanges="keyboard|keyboardHidden|screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density">
-            <layout
-                android:defaultWidth="1400dp"
-                android:defaultHeight="540dp"
-                android:minWidth="900dp"
-                android:minHeight="420dp" />
-        </activity>
+        <!-- QuestHead system keyboard: dual-mode IME. In our own sink editor
+             it drives the active screen window directly; elsewhere it is a
+             normal keyboard. Enable via Settings > Virtual keyboard, or
+             `adb shell ime set org.questhead.spatial/.QuestHeadImeService`. -->
+        <service
+            android:name=".QuestHeadImeService"
+            android:label="@string/ime_name"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
     </application>
 </manifest>

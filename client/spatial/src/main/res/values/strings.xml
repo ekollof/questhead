@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ime_name">QuestHead Keyboard</string>
+    <string name="ime_subtype_en_us">English (US)</string>
+    <string name="ime_subtype_en_gb">English (UK)</string>
+    <string name="ime_subtype_de">Deutsch</string>
+    <string name="ime_subtype_fr">Français</string>
+</resources>
