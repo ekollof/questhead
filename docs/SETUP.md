@@ -149,3 +149,4 @@ debug build, `gradle :spatial:assembleDebug` in `client/`.
 | High CPU | VA-API missing → `vainfo` should show `EncSlice`; else use `--encoder x264 --fps 30 --bitrate-mbps 12` |
 | Input does nothing | `ydotool` needs `/dev/uinput` + daemon (`ydotoold`); without it input is logged only |
 | Lag / macroblocking | 5 GHz close to AP, host wired if possible; lower `--bitrate-mbps` / `--fps` |
+| QuestHead keyboard missing from picker | Fresh install (or update after uninstall) isn't in Horizon's enabled-IME list: `adb shell ime enable org.questhead.spatial/.QuestHeadImeService` (add `ime set …` to make it default). Horizon may flip the default back on panel focus — re-pick from the ⌨ globe menu |
