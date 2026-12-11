@@ -58,6 +58,16 @@ since encoding with no Quest connected wastes CPU/GPU):
 systemctl --user enable --now questhead.service
 ```
 
+### Audio takeover
+
+While any panel streams audio, the server mutes the host's default
+sink — the desktop goes quiet and audio plays in the Quest via the
+monitor tap (mute doesn't silence the monitor). The prior mute state
+is restored exactly when the last panel closes or the server quits,
+including on a crash (key-watchdog backstop via
+`~/.local/share/questhead/audio-takeover`). Opt out:
+`--no-audio-takeover` or `QH_AUDIO_TAKEOVER=0`.
+
 ### Firewall (same LAN only)
 
 mDNS (UDP 5353) + TCP 7710. With `ufw`:

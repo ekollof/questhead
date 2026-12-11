@@ -95,6 +95,7 @@ struct Args {
     output: String,
     test: bool,
     audio: bool,
+    audio_takeover: bool,
 }
 
 fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -127,6 +128,7 @@ impl Args {
             output: env_str("QH_OUTPUT", ""),
             test: false,
             audio: env_or("QH_AUDIO", true),
+            audio_takeover: env_or("QH_AUDIO_TAKEOVER", true),
         };
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
@@ -146,12 +148,13 @@ impl Args {
                 "--output" => a.output = val("--output")?,
                 "--test" => a.test = true,
                 "--no-audio" => a.audio = false,
+                "--no-audio-takeover" => a.audio_takeover = false,
                 "--help" | "-h" => {
                     println!(
                         "questhead-server [--port 7710] [--width W] [--height H] [--fps N]\n\
                          \x20 [--bitrate-mbps N] [--codec auto|h264|hevc]\n\
                          \x20 [--encoder auto|vaapi|x264] [--output HEADLESS-N] [--test]\n\
-                         \x20 [--no-audio]"
+                         \x20 [--no-audio] [--no-audio-takeover]"
                     );
                     std::process::exit(0);
                 }
@@ -343,6 +346,19 @@ struct Shared {
     /// Live sessions, so a control request can retune them in place.
     sessions: std::sync::Mutex<HashMap<u64, tokio::sync::mpsc::Sender<Ev>>>,
     next_id: std::sync::atomic::AtomicU64,
+    /// Host-audio takeover state (see audio_acquire): the default sink
+    /// is muted while any panel plays Quest audio, restored after the
+    /// last one. The monitor tap is unaffected by mute (verified).
+    audio_takeover: std::sync::Mutex<AudioTakeover>,
+}
+
+/// Refcounted host-sink mute held by live audio sessions.
+#[derive(Default)]
+struct AudioTakeover {
+    users: u32,
+    /// Sink we muted (None = not holding, or it was already muted).
+    muted_sink: Option<String>,
+    was_muted: bool,
 }
 
 impl Shared {
@@ -716,6 +732,83 @@ const AUDIO_CHANNELS: u32 = 2;
 /// 10ms of stereo s16le per T_AUDIO message.
 const AUDIO_FRAME_BYTES: usize = (AUDIO_RATE as usize / 100) * AUDIO_CHANNELS as usize * 2;
 
+fn pactl(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("pactl").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn default_sink() -> Option<String> {
+    pactl(&["get-default-sink"]).filter(|s| !s.is_empty())
+}
+
+fn sink_muted(sink: &str) -> Option<bool> {
+    pactl(&["get-sink-mute", sink]).map(|s| s.contains("yes"))
+}
+
+fn set_sink_mute(sink: &str, muted: bool) {
+    let _ = pactl(&["set-sink-mute", sink, if muted { "1" } else { "0" }]);
+}
+
+/// Mirrors the takeover for the key watchdog: if we die abruptly while
+/// holding the sink muted, the watchdog restores it from this file.
+fn audio_state_file() -> PathBuf {
+    state_dir().join("audio-takeover")
+}
+
+impl Shared {
+    /// First audio session mutes the host's default sink: the desktop
+    /// goes quiet while the Quest keeps playing via the monitor tap
+    /// (mute does not silence the monitor — verified). The prior mute
+    /// state is recorded and restored exactly on last release.
+    fn audio_acquire(&self) {
+        let mut t = self.audio_takeover.lock().unwrap();
+        t.users = t.users.saturating_add(1);
+        if t.users > 1 || t.muted_sink.is_some() {
+            return;
+        }
+        let Some(sink) = default_sink() else {
+            log("audio takeover: no default sink, host stays audible");
+            return;
+        };
+        let was = sink_muted(&sink).unwrap_or(false);
+        t.was_muted = was;
+        if was {
+            log("audio takeover: sink already muted, nothing to restore");
+            return;
+        }
+        set_sink_mute(&sink, true);
+        let _ = std::fs::create_dir_all(state_dir());
+        let _ = std::fs::write(audio_state_file(), format!("{sink}\n0\n"));
+        t.muted_sink = Some(sink.clone());
+        log(format!("audio takeover: muted host sink {sink} while panels are open"));
+    }
+
+    fn audio_release(&self) {
+        let mut t = self.audio_takeover.lock().unwrap();
+        t.users = t.users.saturating_sub(1);
+        if t.users == 0 {
+            Self::audio_restore_locked(&mut t);
+        }
+    }
+
+    /// Signal-shutdown path: restore even if sessions are still counted.
+    fn audio_restore_all(&self) {
+        let mut t = self.audio_takeover.lock().unwrap();
+        t.users = 0;
+        Self::audio_restore_locked(&mut t);
+    }
+
+    fn audio_restore_locked(t: &mut AudioTakeover) {
+        if let Some(sink) = t.muted_sink.take() {
+            set_sink_mute(&sink, t.was_muted);
+            let _ = std::fs::remove_file(audio_state_file());
+            log(format!("audio takeover: restored host sink {sink}"));
+        }
+    }
+}
+
 /// Pulse source to capture: the default sink's monitor, via pactl
 /// (QH_AUDIO_SOURCE overrides with an explicit source name).
 fn audio_source() -> String {
@@ -725,14 +818,8 @@ fn audio_source() -> String {
             return s.to_string();
         }
     }
-    if let Ok(out) = std::process::Command::new("pactl")
-        .args(["get-default-sink"])
-        .output()
-    {
-        let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() && !sink.is_empty() {
-            return format!("{sink}.monitor");
-        }
+    if let Some(sink) = default_sink() {
+        return format!("{sink}.monitor");
     }
     "@DEFAULT_MONITOR@".to_string()
 }
@@ -1786,6 +1873,12 @@ async fn handle_client(
     } else {
         None
     };
+    // Hold the host-audio takeover for exactly this session's lifetime:
+    // first panel mutes the desktop sink, last panel restores it.
+    let audio_held = args.audio_takeover && _audio_child.is_some();
+    if audio_held {
+        shared.audio_acquire();
+    }
 
     // Tell the client what it can switch to, straight away.
     let outs = read_monitors().await;
@@ -2070,6 +2163,9 @@ async fn handle_client(
     }
     shared.release(&current);
     shared.unregister(session_id);
+    if audio_held {
+        shared.audio_release();
+    }
     cap.shutdown().await;
 }
 
@@ -2267,7 +2363,21 @@ async fn key_watchdog(parent: u32) {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // Sweep first, log second: logging must never be able to preempt the
+    // Audio takeover backstop first (sync, fast): if the server died
+    // holding the host sink muted, restore it before anything can fail.
+    let state_file = audio_state_file();
+    if let Ok(content) = std::fs::read_to_string(&state_file) {
+        let mut lines = content.lines();
+        if let (Some(sink), Some(was)) = (lines.next(), lines.next()) {
+            let sink = sink.trim();
+            if !sink.is_empty() {
+                set_sink_mute(sink, was.trim() == "1");
+                log(format!("key watchdog: restored host sink {sink}"));
+            }
+        }
+        let _ = std::fs::remove_file(&state_file);
+    }
+    // Sweep before logging: logging must never be able to preempt the
     // release (e.g. a broken stdout pipe).
     sweep_all_keys().await;
     log(format!(
@@ -2277,7 +2387,7 @@ async fn key_watchdog(parent: u32) {
 }
 
 async fn spawn_key_watchdog() {
-    if !have("ydotool") {
+    if !have("ydotool") && !have("pactl") {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -2458,6 +2568,7 @@ async fn run() {
     }
     log("shutting down: releasing all keys");
     release_all_keys().await;
+    shared.audio_restore_all();
 }
 
 #[cfg(test)]
