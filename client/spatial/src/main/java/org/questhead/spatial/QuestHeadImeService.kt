@@ -44,6 +44,8 @@ class QuestHeadImeService : InputMethodService() {
     private var caps = false
     private var localShift = false
     private var layoutIdx = 0
+    /** 0 = main page, 1 = Fn/nav/numpad page (keeps main keys big). */
+    private var page = 0
     private val latched = mutableSetOf<Int>()
 
     private var rootView: View? = null
@@ -64,6 +66,7 @@ class QuestHeadImeService : InputMethodService() {
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
         remoteMode = info.packageName == packageName
+        page = 0
         targetLabel?.text = if (remoteMode) "QuestHead · remote" else "Keyboard"
     }
 
@@ -361,95 +364,112 @@ class QuestHeadImeService : InputMethodService() {
         fun modKey(label: String, code: Int, weight: Float = 1f) =
             keyButton(label, weight, modCode = code) { toggleMod(code) }
 
-        // Function row
-        root.addView(row().apply {
-            addView(keyButton("Esc") { pressKey(1) })
-            listOf(59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88)
-                .forEachIndexed { i, code -> addView(keyButton("F${i + 1}") { pressKey(code) }) }
-            addView(keyButton("PrtSc", 1.2f) { pressKey(99) })
-            addView(keyButton("ScrLk", 1.2f) { pressKey(70) })
-            addView(keyButton("Pause", 1.2f) { pressKey(119) })
-        })
+        if (page == 0) {
+            // Main page: digits, letters, modifiers only (~15 units/row,
+            // so keys stay big in Horizon's 780px IME viewport). F-row,
+            // navigation cluster and numpad live on the Fn page.
+            root.addView(row().apply {
+                for ((n, s) in layout.digits) {
+                    val kc = KbChar(n, s)
+                    addView(keyButton("$n\n$s", kc = kc) { typeText(glyph(kc).toString()) })
+                }
+                addView(keyButton("⌫", 2f) { backspace() })
+            })
 
-        // Number row + nav + numpad top
-        root.addView(row().apply {
-            for ((n, s) in layout.digits) {
-                val kc = KbChar(n, s)
-                addView(keyButton("$n\n$s", kc = kc) { typeText(glyph(kc).toString()) })
-            }
-            addView(keyButton("⌫", 2f) { backspace() })
-            addView(keyButton("Ins") { pressKey(110) })
-            addView(keyButton("Home") { pressKey(102) })
-            addView(keyButton("PgUp") { pressKey(104) })
-            addView(keyButton("Num") { pressKey(69) })
-            addView(keyButton("/") { typeText("/") })
-            addView(keyButton("*") { typeText("*") })
-            addView(keyButton("-") { typeText("-") })
-        })
+            root.addView(row().apply {
+                addView(keyButton("Tab", 1.5f) { pressKey(15) })
+                for (kc in layout.rowTop) addView(letterKey(kc, kc.weight))
+            })
 
-        // Tab + top letter row + nav + numpad
-        root.addView(row().apply {
-            addView(keyButton("Tab", 1.5f) { pressKey(15) })
-            for (kc in layout.rowTop) addView(letterKey(kc, kc.weight))
-            addView(keyButton("Del") { pressKey(111) })
-            addView(keyButton("End") { pressKey(107) })
-            addView(keyButton("PgDn") { pressKey(109) })
-            addView(keyButton("7") { typeText("7") })
-            addView(keyButton("8") { typeText("8") })
-            addView(keyButton("9") { typeText("9") })
-            addView(keyButton("+") { typeText("+") })
-        })
+            root.addView(row().apply {
+                val capsBtn = keyButton("Caps", 1.8f) {
+                    caps = !caps
+                    if (remoteMode) panel()?.pointerKey(58, emptyList())
+                    else sendKeyPair(KeyEvent.KEYCODE_CAPS_LOCK, 0)
+                    relabel()
+                }
+                capsButton = capsBtn
+                addView(capsBtn)
+                for (kc in layout.rowMid) addView(letterKey(kc))
+                addView(keyButton("⏎", 3f) { pressKey(28) })
+            })
 
-        // Caps + home row + Enter + numpad
-        root.addView(row().apply {
-            val capsBtn = keyButton("Caps", 1.8f) {
-                caps = !caps
-                if (remoteMode) panel()?.pointerKey(58, emptyList())
-                else sendKeyPair(KeyEvent.KEYCODE_CAPS_LOCK, 0)
-                relabel()
-            }
-            capsButton = capsBtn
-            addView(capsBtn)
-            for (kc in layout.rowMid) addView(letterKey(kc))
-            addView(keyButton("⏎", 3f) { pressKey(28) })
-            addView(spacer(1.8f))
-            addView(keyButton("4") { typeText("4") })
-            addView(keyButton("5") { typeText("5") })
-            addView(keyButton("6") { typeText("6") })
-        })
+            root.addView(row().apply {
+                val s1 = keyButton("Shift", 2.3f) { localShift = !localShift; relabel() }
+                shiftButtons.add(s1); addView(s1)
+                for (kc in layout.rowBot) addView(letterKey(kc))
+                val s2 = keyButton("Shift", 1.8f) { localShift = !localShift; relabel() }
+                shiftButtons.add(s2); addView(s2)
+                addView(keyButton("↑") { pressKey(103) })
+            })
 
-        // Shift + bottom letters + arrows + numpad
-        root.addView(row().apply {
-            val s1 = keyButton("Shift", 2.3f) { localShift = !localShift; relabel() }
-            shiftButtons.add(s1); addView(s1)
-            for (kc in layout.rowBot) addView(letterKey(kc))
-            val s2 = keyButton("Shift", 1.8f) { localShift = !localShift; relabel() }
-            shiftButtons.add(s2); addView(s2)
-            addView(spacer(1f))
-            addView(keyButton("↑") { pressKey(103) })
-            addView(spacer(1f))
-            addView(keyButton("1") { typeText("1") })
-            addView(keyButton("2") { typeText("2") })
-            addView(keyButton("3") { typeText("3") })
-            addView(keyButton("⏎") { pressKey(96) })
-        })
+            root.addView(row().apply {
+                addView(keyButton("Fn", 1.3f) { page = 1; refresh() })
+                addView(modKey("Ctrl", 29, 1.3f))
+                addView(modKey("Super", 125, 1.3f))
+                addView(modKey("Alt", 56, 1.3f))
+                addView(keyButton("Space", 5f) { typeText(" ") })
+                addView(modKey("Alt", 100, 1.3f))
+                addView(modKey("Super", 126, 1.3f))
+                addView(keyButton("Menu", 1.3f) { pressKey(139) })
+                addView(modKey("Ctrl", 97, 1.3f))
+                addView(keyButton("←") { pressKey(105) })
+                addView(keyButton("↓") { pressKey(108) })
+                addView(keyButton("→") { pressKey(106) })
+            })
+        } else {
+            // Fn page: function row, navigation cluster, numpad.
+            root.addView(row().apply {
+                addView(keyButton("Esc") { pressKey(1) })
+                listOf(59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88)
+                    .forEachIndexed { i, code -> addView(keyButton("F${i + 1}") { pressKey(code) }) }
+                addView(keyButton("PrtSc", 1.2f) { pressKey(99) })
+                addView(keyButton("ScrLk", 1.2f) { pressKey(70) })
+                addView(keyButton("Pause", 1.2f) { pressKey(119) })
+            })
 
-        // Modifiers + space + arrows + numpad bottom
-        root.addView(row().apply {
-            addView(modKey("Ctrl", 29, 1.3f))
-            addView(modKey("Super", 125, 1.3f))
-            addView(modKey("Alt", 56, 1.3f))
-            addView(keyButton("Space", 5f) { typeText(" ") })
-            addView(modKey("Alt", 100, 1.3f))
-            addView(modKey("Super", 126, 1.3f))
-            addView(keyButton("Menu", 1.3f) { pressKey(139) })
-            addView(modKey("Ctrl", 97, 1.3f))
-            addView(keyButton("←") { pressKey(105) })
-            addView(keyButton("↓") { pressKey(108) })
-            addView(keyButton("→") { pressKey(106) })
-            addView(keyButton("0", 2f) { typeText("0") })
-            addView(keyButton(".") { typeText(".") })
-        })
+            root.addView(row().apply {
+                addView(keyButton("Ins") { pressKey(110) })
+                addView(keyButton("Home") { pressKey(102) })
+                addView(keyButton("PgUp") { pressKey(104) })
+                addView(keyButton("Del") { pressKey(111) })
+                addView(keyButton("End") { pressKey(107) })
+                addView(keyButton("PgDn") { pressKey(109) })
+                addView(keyButton("Fn", 1.3f) { page = 0; refresh() })
+            })
+
+            root.addView(row().apply {
+                addView(keyButton("Num") { pressKey(69) })
+                addView(keyButton("/") { typeText("/") })
+                addView(keyButton("*") { typeText("*") })
+                addView(keyButton("-") { typeText("-") })
+            })
+
+            root.addView(row().apply {
+                addView(keyButton("7") { typeText("7") })
+                addView(keyButton("8") { typeText("8") })
+                addView(keyButton("9") { typeText("9") })
+                addView(keyButton("+") { typeText("+") })
+            })
+
+            root.addView(row().apply {
+                addView(keyButton("4") { typeText("4") })
+                addView(keyButton("5") { typeText("5") })
+                addView(keyButton("6") { typeText("6") })
+                addView(keyButton("⏎") { pressKey(96) })
+            })
+
+            root.addView(row().apply {
+                addView(keyButton("1") { typeText("1") })
+                addView(keyButton("2") { typeText("2") })
+                addView(keyButton("3") { typeText("3") })
+            })
+
+            root.addView(row().apply {
+                addView(keyButton("0", 2f) { typeText("0") })
+                addView(keyButton(".") { typeText(".") })
+            })
+        }
 
         root.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
