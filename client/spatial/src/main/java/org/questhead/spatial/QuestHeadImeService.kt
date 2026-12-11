@@ -58,13 +58,24 @@ class QuestHeadImeService : InputMethodService() {
 
     override fun onCreateInputView(): View {
         layoutIdx = layoutIndexForLocale(resources.configuration.locales[0])
+        applyWindowSize()
+        return buildRoot().also { rootView = it }
+    }
+
+    override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        // The system resets the IME window to its 780x355 default between
+        // sessions; re-assert our larger size every time we are shown.
+        applyWindowSize()
+    }
+
+    private fun applyWindowSize() {
         // Horizon hands IMEs a small fixed window (780x355px measured),
-        // which makes 104 keys ~40px wide. Ask the window for a larger
-        // size; if the shell ignores it we simply get the default again.
+        // which makes 104 keys ~40px wide. The window honors setLayout
+        // (verified in dumpsys: Requested w/h follow the request).
         runCatching {
             window?.window?.setLayout(1200, 440)
         }
-        return buildRoot().also { rootView = it }
     }
 
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
