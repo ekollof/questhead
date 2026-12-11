@@ -326,7 +326,7 @@ class QuestHeadImeService : InputMethodService() {
         return v
     }
 
-    private fun buildRoot(): LinearLayout {
+    private fun buildRoot(): View {
         glyphButtons.clear()
         modButtons.clear()
         shiftButtons = mutableListOf()
@@ -482,10 +482,20 @@ class QuestHeadImeService : InputMethodService() {
             addView(keyButton(".") { typeText(".") })
         })
 
-        root.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
+        // Explicit panel bounds, centered in a full-window frame: the IME
+        // window is first measured at full-display width, and only an
+        // explicit width keeps row weights distributing over 1200px
+        // instead of the display width (which clipped the right-hand
+        // key clusters inside the panel).
+        val frame = android.widget.FrameLayout(this)
+        frame.addView(
+            root,
+            android.widget.FrameLayout.LayoutParams(
+                1200,
+                440,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ),
         )
-        return root
+        return frame
     }
 }
