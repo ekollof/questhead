@@ -41,9 +41,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # NOTE: no setup-android action — v3 tries to install the removed
+      # legacy 'tools' package. GH runners ship the SDK preinstalled;
+      # drive sdkmanager directly.
       - name: Install SDK packages
         run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - name: Restore signing keystore
