@@ -47,31 +47,50 @@ Omarchy/Hyprland-native version.
 
 ## Quick start
 
+You need: an **Omarchy** (Arch-based) host and a **Quest 3** in
+developer mode, on the same LAN (5 GHz recommended).
+
+### 1. Host (Omarchy)
+
 ```sh
-# prepare this Omarchy host (packages, avahi, ydotoold, firewall, unit)
-./install.sh --yes
+git clone https://github.com/ekollof/questhead.git
+cd questhead
 
-# 1. check host
-./questhead doctor
-
-# 2. create Quest-sized virtual screen
-./questhead virtual-on --mode 2560x1440@60
-
-# 3. serve it (test pattern first — no capture needed)
-./questhead serve --test
-
-# 4. real desktop (needs portal approval once, remembered after)
-./questhead serve
-
-# Quest 3: enable developer mode, then sideload the prebuilt APK
-./questhead apk        # builds the signed release APK into dist/
-adb install -r dist/questhead-spatial-*.apk
-# open QuestHead → tap your Omarchy host → new monitor appears
-# (switching from a debug build? adb uninstall org.questhead.spatial first)
-# move windows with Super+Shift+Right (Omarchy) or --workspace 8
+./install.sh --yes     # packages, Rust server build, avahi, ydotoold, firewall, unit
+./questhead doctor     # sanity-check the host
+./questhead virtual-on --mode 2560x1440@60   # create the virtual screen
+./questhead serve --test                     # test pattern (proves net + decode)
+./questhead serve                            # real desktop (portal approval once)
 ```
 
-Full steps: [`docs/SETUP.md`](docs/SETUP.md). Protocol: [`PROTOCOL.md`](PROTOCOL.md).
+Serve at login instead: `systemctl --user enable --now questhead.service`
+(installed by install.sh, disabled by default).
+
+### 2. Headset (Quest 3)
+
+1. **Developer mode** (one-time): Meta Horizon phone app → Devices →
+   Quest 3 → Developer mode ON (needs a free Meta developer account).
+2. **Sideload the APK**: download `questhead-spatial-<version>.apk`
+   from [Releases](https://github.com/ekollof/questhead/releases/latest)
+   (or build it yourself: `./questhead apk` → `dist/`). Connect the
+   headset by USB (or wireless adb) and install:
+
+   ```sh
+   adb install -r questhead-spatial-<version>.apk
+   ```
+
+3. **Enable the QuestHead keyboard** (fresh installs only):
+
+   ```sh
+   adb shell ime enable org.questhead.spatial/.QuestHeadImeService
+   ```
+
+4. **Open QuestHead** (Library → Unknown sources) → tap your
+   `…-omarchy` host → the virtual screen appears as a panel.
+   Move windows onto it with `Super+Shift+Right`.
+
+Full steps, controls, and troubleshooting: [`docs/SETUP.md`](docs/SETUP.md).
+Protocol: [`PROTOCOL.md`](PROTOCOL.md).
 
 ## Commands
 
