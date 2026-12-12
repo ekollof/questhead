@@ -1,6 +1,6 @@
 [package]
 name = "questhead-server"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "Omarchy virtual-display streamer for Quest 3"
 

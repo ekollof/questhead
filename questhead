@@ -152,8 +152,13 @@ cmd_apk() {
   export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
   export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}"
   [[ -f "$QH_DIR/client/keystore.properties" ]] || die "no signing keystore — create client/keystore.properties pointing at a release keystore (see docs/SETUP.md)"
-  have gradle || die "need gradle (sudo pacman -S gradle) or build manually in client/"
-  ( cd "$QH_DIR/client" && gradle :spatial:assembleRelease )
+  local gradle_cmd="gradle"
+  if [[ -x "$QH_DIR/client/gradlew" ]]; then
+    gradle_cmd="$QH_DIR/client/gradlew"
+  else
+    have gradle || die "need gradle (sudo pacman -S gradle) or build manually in client/"
+  fi
+  ( cd "$QH_DIR/client" && "$gradle_cmd" :spatial:assembleRelease )
   local apk="$QH_DIR/client/spatial/build/outputs/apk/release/spatial-release.apk"
   [[ -f "$apk" ]] || die "signed release APK not found at $apk (unsigned build? check keystore.properties)"
   local ver=""

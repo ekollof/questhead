@@ -2,6 +2,11 @@
   <img src="assets/clean-logo-design-featuring-1.jpg" alt="QuestHead" width="640">
 </p>
 
+<p align="center">
+  <a href="https://github.com/ekollof/questhead/actions/workflows/release.yml"><img src="https://github.com/ekollof/questhead/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+  <a href="https://github.com/ekollof/questhead/releases/latest"><img src="https://img.shields.io/github/v/release/ekollof/questhead" alt="Latest release"></a>
+</p>
+
 # questhead
 
 Virtual screens from an **Omarchy** host to a sideloaded APK on **Quest 3**.

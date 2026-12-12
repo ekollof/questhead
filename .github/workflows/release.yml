@@ -1,0 +1,66 @@
+name: Release
+
+# Tag-driven: push a vX.Y.Z tag -> build server + signed APK -> attach
+# both (plus sha256s) to a GitHub release. The APK signing key lives
+# in repo secrets (QUESTHEAD_JKS_B64 / QUESTHEAD_JKS_PASSWORD) so
+# release binary signature continuity matches local builds.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build + test server
+        working-directory: server
+        run: |
+          cargo test --release
+          cargo build --release
+          cp target/release/questhead-server questhead-server-linux-x86_64
+          sha256sum questhead-server-linux-x86_64 > questhead-server-linux-x86_64.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            server/questhead-server-linux-x86_64
+            server/questhead-server-linux-x86_64.sha256
+
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Restore signing keystore
+        env:
+          QUESTHEAD_JKS_B64: ${{ secrets.QUESTHEAD_JKS_B64 }}
+          QUESTHEAD_JKS_PASSWORD: ${{ secrets.QUESTHEAD_JKS_PASSWORD }}
+        run: |
+          echo "$QUESTHEAD_JKS_B64" | base64 -d > "$GITHUB_WORKSPACE/questhead-release.jks"
+          cat > client/keystore.properties <<EOF
+          storeFile=$GITHUB_WORKSPACE/questhead-release.jks
+          storePassword=$QUESTHEAD_JKS_PASSWORD
+          keyAlias=questhead
+          keyPassword=$QUESTHEAD_JKS_PASSWORD
+          EOF
+      - name: Build signed APK into dist/
+        run: ./questhead apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
