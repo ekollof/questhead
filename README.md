@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/clean-logo-design-featuring-1.jpg" alt="QuestHead" width="640">
+</p>
+
 # questhead
 
 Virtual screens from an **Omarchy** host to a sideloaded APK on **Quest 3**.
